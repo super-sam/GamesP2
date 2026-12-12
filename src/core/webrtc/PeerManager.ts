@@ -296,6 +296,8 @@ export class PeerManager {
     offerCode: string;
     hasLanIpv4: boolean;
     hasMdnsOnly: boolean;
+    candidateCount: number;
+    candidateIps: string[];
   }> {
     if (this.mode !== 'host') {
       throw new Error('Start hosting before generating a guest QR offer.');
@@ -340,8 +342,10 @@ export class PeerManager {
     const hostName = this.players[0]?.name || 'Host';
     const compressed = compressSDPWithStats(pc.localDescription, hostName);
     this.connectionStatus = compressed.hasLanIpv4
-      ? 'Offer QR ready (LAN IP detected)'
-      : 'Offer QR ready — let guest scan it';
+      ? `Offer QR ready (${compressed.candidateIps[0]})`
+      : compressed.candidateCount === 0
+        ? 'No local IP found (0 candidates)'
+        : 'Offer QR ready — let guest scan it';
     this.emitSnapshot();
 
     return {
@@ -349,6 +353,8 @@ export class PeerManager {
       offerCode: compressed.code,
       hasLanIpv4: compressed.hasLanIpv4,
       hasMdnsOnly: compressed.hasMdnsOnly,
+      candidateCount: compressed.candidateCount,
+      candidateIps: compressed.candidateIps,
     };
   }
 

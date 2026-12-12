@@ -245,6 +245,12 @@ export function QRLobby({
   // Host pairing state
   const [hostStep, setHostStep] = useState<HostPairStep>('generating');
   const [offerCode, setOfferCode] = useState('');
+  const [offerDiag, setOfferDiag] = useState<{
+    candidateCount: number;
+    hasLanIpv4: boolean;
+    hasMdnsOnly: boolean;
+    firstIp: string | null;
+  } | null>(null);
   const [lastJoinedName, setLastJoinedName] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -300,6 +306,12 @@ export function QRLobby({
     try {
       const res = await peerManager.createOfferForGuest();
       setOfferCode(res.offerCode);
+      setOfferDiag({
+        candidateCount: res.candidateCount,
+        hasLanIpv4: res.hasLanIpv4,
+        hasMdnsOnly: res.hasMdnsOnly,
+        firstIp: res.candidateIps[0] ?? null,
+      });
       setHostStep('show-offer');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create WebRTC Offer.');
@@ -316,6 +328,12 @@ export function QRLobby({
       .then((res) => {
         if (cancelled) return;
         setOfferCode(res.offerCode);
+        setOfferDiag({
+          candidateCount: res.candidateCount,
+          hasLanIpv4: res.hasLanIpv4,
+          hasMdnsOnly: res.hasMdnsOnly,
+          firstIp: res.candidateIps[0] ?? null,
+        });
         setHostStep('show-offer');
       })
       .catch((err: unknown) => {
@@ -607,7 +625,11 @@ export function QRLobby({
                 </div>
 
                 <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-                  <span>Compressed SDP ({offerCode.length} chars)</span>
+                  <span>
+                    {offerDiag?.hasLanIpv4 && offerDiag.firstIp
+                      ? `LAN IP: ${offerDiag.firstIp} (${offerCode.length}c)`
+                      : `Compressed SDP (${offerCode.length} chars)`}
+                  </span>
                   <button
                     type="button"
                     onClick={() => void handleCopyCode(offerCode)}
@@ -626,6 +648,18 @@ export function QRLobby({
                     )}
                   </button>
                 </div>
+
+                {offerDiag && offerDiag.candidateCount === 0 && (
+                  <p className="rounded-xl bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-200 leading-relaxed border border-rose-500/25">
+                    <strong>0 local IPs detected:</strong> Android Chrome cannot host WebRTC on its own offline hotspot. Connect both phones to the same Wi-Fi (even with internet unplugged) or turn on Hotspot on the other phone (e.g. iPhone) and join it.
+                  </p>
+                )}
+
+                {offerDiag && offerDiag.hasMdnsOnly && (
+                  <p className="rounded-xl bg-amber-400/12 px-3.5 py-2 text-xs text-amber-200 leading-relaxed">
+                    Browser hid your LAN IP (mDNS only). Allow camera access and tap Refresh if pairing fails.
+                  </p>
+                )}
 
                 <button
                   type="button"

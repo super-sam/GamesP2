@@ -216,6 +216,7 @@ export interface CompressSDPResult {
   candidateCount: number;
   hasLanIpv4: boolean;
   hasMdnsOnly: boolean;
+  candidateIps: string[];
 }
 
 /**
@@ -299,6 +300,7 @@ export function compressSDPWithStats(
     candidateCount: keptCandidates.length,
     hasLanIpv4,
     hasMdnsOnly,
+    candidateIps: keptCandidates.map((c) => c.i),
   };
 }
 
