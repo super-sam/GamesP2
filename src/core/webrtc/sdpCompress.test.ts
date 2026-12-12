@@ -1,0 +1,70 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ANSWER_PREFIX,
+  OFFER_PREFIX,
+  compressSDP,
+  decompressSDP,
+  detectSignalKind,
+} from './sdpCompress';
+
+const SAMPLE_OFFER_SDP = [
+  'v=0',
+  'o=- 4611731400430051336 2 IN IP4 127.0.0.1',
+  's=-',
+  't=0 0',
+  'a=group:BUNDLE 0 1',
+  'a=extmap-allow-mixed',
+  'a=msid-semantic: WMS',
+  'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+  'c=IN IP4 0.0.0.0',
+  'a=rtpmap:111 opus/48000/2',
+  'a=mid:1',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+  'c=IN IP4 0.0.0.0',
+  'a=ice-ufrag:AbCd',
+  'a=ice-pwd:superSecretIcePassword123456',
+  'a=ice-options:trickle',
+  'a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+  'a=setup:actpass',
+  'a=mid:0',
+  'a=sctp-port:5000',
+  'a=max-message-size:262144',
+  'a=candidate:111111 1 udp 2122260223 192.168.1.42 54321 typ host generation 0',
+  'a=candidate:222222 1 udp 1686052607 203.0.113.5 61234 typ srflx raddr 192.168.1.42 rport 54321 generation 0',
+  'a=candidate:333333 1 tcp 1518280447 192.168.1.42 9 typ host tcptype active generation 0',
+  'a=end-of-candidates',
+].join('\r\n');
+
+describe('sdpCompress', () => {
+  it('strips audio/video sections, filters non-host candidates, and round-trips compactly', () => {
+    const encoded = compressSDP({ type: 'offer', sdp: SAMPLE_OFFER_SDP }, 'Sam');
+    expect(encoded.startsWith(OFFER_PREFIX)).toBe(true);
+    expect(detectSignalKind(encoded)).toBe('offer');
+    // Significantly smaller than raw SDP for crisp low-density QR codes
+    expect(encoded.length).toBeLessThan(350);
+
+    const decoded = decompressSDP(encoded);
+    expect(decoded.kind).toBe('offer');
+    expect(decoded.name).toBe('Sam');
+    expect(decoded.candidateCount).toBe(1);
+    expect(decoded.sdp.type).toBe('offer');
+    expect(decoded.sdp.sdp).toContain('m=application 9 UDP/DTLS/SCTP webrtc-datachannel');
+    expect(decoded.sdp.sdp).toContain('a=ice-ufrag:AbCd');
+    expect(decoded.sdp.sdp).toContain('a=ice-pwd:superSecretIcePassword123456');
+    expect(decoded.sdp.sdp).toContain('192.168.1.42 54321 typ host');
+    expect(decoded.sdp.sdp).not.toContain('m=audio');
+    expect(decoded.sdp.sdp).not.toContain('typ srflx');
+  });
+
+  it('distinguishes Answer payloads cleanly', () => {
+    const answerSdp = SAMPLE_OFFER_SDP.replace('a=setup:actpass', 'a=setup:active');
+    const encoded = compressSDP({ type: 'answer', sdp: answerSdp }, 'Maya');
+    expect(encoded.startsWith(ANSWER_PREFIX)).toBe(true);
+    expect(detectSignalKind(encoded)).toBe('answer');
+
+    const decoded = decompressSDP(encoded);
+    expect(decoded.kind).toBe('answer');
+    expect(decoded.name).toBe('Maya');
+    expect(decoded.sdp.sdp).toContain('a=setup:active');
+  });
+});

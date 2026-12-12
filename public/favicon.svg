@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="116" fill="#0D1117"/>
+  <rect x="28" y="28" width="456" height="456" rx="92" fill="#161D28" stroke="#283446" stroke-width="8"/>
+  <!-- 4 tactile party game quadrant tiles (Ludo & party palette) -->
+  <rect x="86" y="86" width="154" height="154" rx="34" fill="#F95738"/>
+  <rect x="272" y="86" width="154" height="154" rx="34" fill="#10B981"/>
+  <rect x="86" y="272" width="154" height="154" rx="34" fill="#06B6D4"/>
+  <rect x="272" y="272" width="154" height="154" rx="34" fill="#FBBF24"/>
+  <!-- Center P2P node badge -->
+  <circle cx="256" cy="256" r="76" fill="#0D1117" stroke="#E2E8F0" stroke-width="10"/>
+  <!-- P2P handshake wave dots -->
+  <circle cx="222" cy="256" r="14" fill="#F95738"/>
+  <circle cx="290" cy="256" r="14" fill="#10B981"/>
+  <path d="M236 256H276" stroke="#F8FAFC" stroke-width="10" stroke-linecap="round"/>
+  <!-- Quadrant pips -->
+  <circle cx="145" cy="145" r="18" fill="#FFF7ED"/>
+  <circle cx="367" cy="145" r="18" fill="#ECFDF5"/>
+  <circle cx="145" cy="367" r="18" fill="#ECFEFF"/>
+  <circle cx="367" cy="367" r="18" fill="#FFFBEB"/>
+</svg>
