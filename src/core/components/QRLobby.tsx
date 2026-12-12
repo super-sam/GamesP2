@@ -714,6 +714,31 @@ export function QRLobby({
                       {snapshot.handshakeHint}
                     </p>
                   )}
+                  {snapshot.diagnostics && (
+                    <div className="mt-2 rounded-xl bg-slate-950/90 px-3 py-2 text-left font-mono text-[10px] text-slate-300 border border-slate-800 space-y-0.5 break-all">
+                      <div>
+                        Local:{' '}
+                        {snapshot.diagnostics.localIps.length > 0
+                          ? snapshot.diagnostics.localIps.join(', ')
+                          : 'none (0)'}
+                      </div>
+                      <div>
+                        Remote:{' '}
+                        {snapshot.diagnostics.remoteIps.length > 0
+                          ? snapshot.diagnostics.remoteIps.join(', ')
+                          : 'none (0)'}
+                      </div>
+                      <div>
+                        ICE: {snapshot.diagnostics.iceState} | Conn: {snapshot.diagnostics.connState}
+                      </div>
+                      <div>
+                        Pairs: {snapshot.diagnostics.pairsTried} | Sent:{' '}
+                        {snapshot.diagnostics.requestsSent} | Recv:{' '}
+                        {snapshot.diagnostics.responsesReceived}/
+                        {snapshot.diagnostics.requestsReceived}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex w-full flex-col gap-2 pt-2">
@@ -884,6 +909,39 @@ export function QRLobby({
                     )}
                   </button>
                 </div>
+
+                {!snapshot.handshakeFailed && (
+                  <button
+                    type="button"
+                    onClick={() => void peerManager.pingHostCandidates()}
+                    className="tactile-btn w-full rounded-2xl bg-slate-800 px-4 py-2.5 text-xs font-semibold text-cyan-300 border border-cyan-500/30 hover:bg-slate-700"
+                  >
+                    Host Scanned My QR — Ping Host Now
+                  </button>
+                )}
+
+                {snapshot.diagnostics && (
+                  <div className="rounded-xl bg-slate-950/90 px-3 py-2 text-left font-mono text-[10px] text-slate-300 border border-slate-800 space-y-0.5 break-all">
+                    <div>
+                      Local:{' '}
+                      {snapshot.diagnostics.localIps.length > 0
+                        ? snapshot.diagnostics.localIps.join(', ')
+                        : 'none (0)'}
+                    </div>
+                    <div>
+                      Host:{' '}
+                      {snapshot.diagnostics.remoteIps.length > 0
+                        ? snapshot.diagnostics.remoteIps.join(', ')
+                        : 'none (0)'}
+                    </div>
+                    <div>
+                      ICE: {snapshot.diagnostics.iceState} | Sent:{' '}
+                      {snapshot.diagnostics.requestsSent} | Recv:{' '}
+                      {snapshot.diagnostics.responsesReceived}/
+                      {snapshot.diagnostics.requestsReceived}
+                    </div>
+                  </div>
+                )}
 
                 {snapshot.handshakeHint && (
                   <div className="space-y-2 pt-1 text-left">

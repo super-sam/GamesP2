@@ -49,6 +49,9 @@ export interface DecodedSignal {
   kind: SignalKind;
   name: string;
   sdp: RTCSessionDescriptionInit;
+  sdpWithoutCandidates: RTCSessionDescriptionInit;
+  candidateLines: string[];
+  candidateIps: string[];
   candidateCount: number;
   hasLanIpv4: boolean;
   hasMdnsOnly: boolean;
@@ -363,20 +366,19 @@ export function decompressSDP(encoded: string): DecodedSignal {
     sdpLines.push(`a=max-message-size:${parsed.ms}`);
   }
 
+  const baseLines = [...sdpLines];
+  const candidateLines: string[] = [];
+
   for (const cand of parsed.c) {
     const proto = cand.r === 't' ? 'tcp' : 'udp';
     const typ = CHAR_TO_CAND_TYPE[cand.t] ?? 'host';
     const tcptype = proto === 'tcp' ? ' tcptype passive' : '';
     // RFC 5245 requires raddr/rport on non-host candidates (srflx/relay/prflx)
     const raddrPart = typ !== 'host' ? ' raddr 0.0.0.0 rport 0' : '';
-    sdpLines.push(
-      `a=candidate:${cand.f} 1 ${proto} ${cand.p} ${cand.i} ${cand.o} typ ${typ}${raddrPart}${tcptype} generation 0`,
-    );
+    const line = `candidate:${cand.f} 1 ${proto} ${cand.p} ${cand.i} ${cand.o} typ ${typ}${raddrPart}${tcptype} generation 0`;
+    candidateLines.push(line);
+    sdpLines.push(`a=${line}`);
   }
-
-  // Note: Intentionally omit `a=end-of-candidates` so a waiting Guest keeps its ICE
-  // agent open for incoming Host packets instead of prematurely timing out to `failed`
-  // during the 10–30 second manual QR scan window.
 
   const hasLanIpv4 = parsed.c.some((c) => isIpv4(c.i));
   const hasMdnsOnly = parsed.c.length > 0 && parsed.c.every((c) => c.i.endsWith('.local'));
@@ -385,11 +387,17 @@ export function decompressSDP(encoded: string): DecodedSignal {
     kind,
     name: parsed.n || (kind === 'offer' ? 'Host' : 'Guest'),
     candidateCount: parsed.c.length,
+    candidateIps: parsed.c.map((c) => c.i),
+    candidateLines,
     hasLanIpv4,
     hasMdnsOnly,
     sdp: {
       type: kind,
       sdp: `${sdpLines.join('\r\n')}\r\n`,
+    },
+    sdpWithoutCandidates: {
+      type: kind,
+      sdp: `${baseLines.join('\r\n')}\r\n`,
     },
   };
 }
