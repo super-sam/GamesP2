@@ -41,7 +41,7 @@ interface CompactSignalPayload {
   sp: number;
   /** Max message size (optional) */
   ms?: number;
-  /** Kept ICE candidates (prefer local UDP host candidates) */
+  /** Kept ICE candidates (local LAN host first, plus optional srflx backup) */
   c: CompactCandidate[];
 }
 
@@ -50,6 +50,8 @@ export interface DecodedSignal {
   name: string;
   sdp: RTCSessionDescriptionInit;
   candidateCount: number;
+  hasLanIpv4: boolean;
+  hasMdnsOnly: boolean;
 }
 
 const SETUP_TO_CHAR: Record<string, 'x' | 'a' | 'p'> = {
@@ -78,6 +80,14 @@ const CHAR_TO_CAND_TYPE: Record<string, string> = {
   x: 'prflx',
 };
 
+function isPrivateIpv4(ip: string): boolean {
+  return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
+}
+
+function isIpv4(ip: string): boolean {
+  return /^\d+\.\d+\.\d+\.\d+$/.test(ip);
+}
+
 /**
  * Extract only the application (DataChannel) section lines from raw SDP,
  * discarding any audio/video sections and non-essential attributes.
@@ -101,7 +111,6 @@ function extractApplicationSection(rawSdp: string): {
         section = 'application';
         appLines.push(line);
       } else {
-        // Strip audio/video media sections completely
         section = 'ignored';
       }
       continue;
@@ -118,7 +127,6 @@ function extractApplicationSection(rawSdp: string): {
 }
 
 function parseCandidateLine(line: string): CompactCandidate | null {
-  // Example: a=candidate:842163049 1 udp 1677729535 192.168.1.42 54321 typ host generation 0
   const body = line.replace(/^a=candidate:/, '').trim();
   const parts = body.split(/\s+/);
   if (parts.length < 8) return null;
@@ -132,7 +140,7 @@ function parseCandidateLine(line: string): CompactCandidate | null {
   const typIdx = parts.indexOf('typ');
   const typ = typIdx >= 0 && parts[typIdx + 1] ? parts[typIdx + 1].toLowerCase() : 'host';
 
-  if (component !== '1' || Number.isNaN(priority) || Number.isNaN(port)) {
+  if (component !== '1' || Number.isNaN(priority) || Number.isNaN(port) || port <= 0) {
     return null;
   }
 
@@ -146,8 +154,20 @@ function parseCandidateLine(line: string): CompactCandidate | null {
   };
 }
 
-function filterOfflineCandidates(candidates: CompactCandidate[]): CompactCandidate[] {
-  // Deduplicate by IP + port + protocol
+function scoreCandidate(c: CompactCandidate): number {
+  if (c.t === 'h' && c.r === 'u') {
+    if (isPrivateIpv4(c.i)) return 100;
+    if (isIpv4(c.i)) return 85;
+    if (c.i.endsWith('.local')) return 55;
+    // IPv6 host
+    return 70;
+  }
+  if (c.t === 's' && c.r === 'u') return 45;
+  if (c.t === 'h') return 35;
+  return 10;
+}
+
+function filterCandidates(candidates: CompactCandidate[]): CompactCandidate[] {
   const seen = new Set<string>();
   const unique: CompactCandidate[] = [];
   for (const cand of candidates) {
@@ -158,28 +178,28 @@ function filterOfflineCandidates(candidates: CompactCandidate[]): CompactCandida
     }
   }
 
-  // Prefer local host UDP candidates for 100% offline LAN / hotspot pairing
-  const udpHost = unique.filter((c) => c.t === 'h' && c.r === 'u');
-  if (udpHost.length > 0) {
-    // Prefer IPv4 private LAN addresses first, then mDNS .local, then IPv6
-    return udpHost
-      .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
-      .slice(0, 6);
+  // Always prioritize local UDP host candidates (100% offline LAN / hotspot)
+  const udpHost = unique
+    .filter((c) => c.t === 'h' && c.r === 'u')
+    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+    .slice(0, 4);
+
+  // Keep at most 1 srflx UDP candidate as a non-blocking backup for Wi-Fi routers with AP isolation
+  const udpSrflx = unique
+    .filter((c) => c.t === 's' && c.r === 'u')
+    .sort((a, b) => b.p - a.p)
+    .slice(0, 1);
+
+  if (udpHost.length > 0 || udpSrflx.length > 0) {
+    return [...udpHost, ...udpSrflx];
   }
 
-  const anyHost = unique.filter((c) => c.t === 'h');
+  const anyHost = unique.filter((c) => c.t === 'h').slice(0, 4);
   if (anyHost.length > 0) {
-    return anyHost.slice(0, 6);
+    return anyHost;
   }
 
   return unique.slice(0, 4);
-}
-
-function scoreCandidate(c: CompactCandidate): number {
-  if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(c.i)) return 100;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(c.i)) return 80;
-  if (c.i.endsWith('.local')) return 60;
-  return 30;
 }
 
 function formatFingerprint(compactHex: string): string {
@@ -191,14 +211,21 @@ function formatFingerprint(compactHex: string): string {
   return pairs.join(':');
 }
 
+export interface CompressSDPResult {
+  code: string;
+  candidateCount: number;
+  hasLanIpv4: boolean;
+  hasMdnsOnly: boolean;
+}
+
 /**
- * Strip unused audio/video SDP lines, retain local host ICE candidates,
- * and compress the minimal DataChannel SDP payload with LZString for low-density QR codes.
+ * Strip unused audio/video SDP lines, retain prioritized local host ICE candidates
+ * (plus optional srflx fallback), and compress with LZString for low-density QR codes.
  */
-export function compressSDP(
+export function compressSDPWithStats(
   desc: RTCSessionDescriptionInit,
   senderName: string,
-): string {
+): CompressSDPResult {
   if (!desc.sdp || (desc.type !== 'offer' && desc.type !== 'answer')) {
     throw new Error('Only valid WebRTC offer or answer SDP descriptions can be compressed.');
   }
@@ -245,7 +272,10 @@ export function compressSDP(
     throw new Error('Incomplete WebRTC SDP: missing ICE credentials or DTLS fingerprint.');
   }
 
-  const keptCandidates = filterOfflineCandidates(parsedCandidates);
+  const keptCandidates = filterCandidates(parsedCandidates);
+  const hasLanIpv4 = keptCandidates.some((c) => isIpv4(c.i));
+  const hasMdnsOnly =
+    keptCandidates.length > 0 && keptCandidates.every((c) => c.i.endsWith('.local'));
 
   const payload: CompactSignalPayload = {
     v: 1,
@@ -263,7 +293,20 @@ export function compressSDP(
 
   const compressed = LZString.compressToEncodedURIComponent(JSON.stringify(payload));
   const prefix = desc.type === 'offer' ? OFFER_PREFIX : ANSWER_PREFIX;
-  return `${prefix}${compressed}`;
+
+  return {
+    code: `${prefix}${compressed}`,
+    candidateCount: keptCandidates.length,
+    hasLanIpv4,
+    hasMdnsOnly,
+  };
+}
+
+export function compressSDP(
+  desc: RTCSessionDescriptionInit,
+  senderName: string,
+): string {
+  return compressSDPWithStats(desc, senderName).code;
 }
 
 /**
@@ -307,6 +350,7 @@ export function decompressSDP(encoded: string): DecodedSignal {
     'c=IN IP4 0.0.0.0',
     `a=ice-ufrag:${parsed.u}`,
     `a=ice-pwd:${parsed.p}`,
+    'a=ice-options:trickle',
     `a=fingerprint:sha-256 ${fingerprint}`,
     `a=setup:${setupStr}`,
     `a=mid:${parsed.m}`,
@@ -321,17 +365,26 @@ export function decompressSDP(encoded: string): DecodedSignal {
     const proto = cand.r === 't' ? 'tcp' : 'udp';
     const typ = CHAR_TO_CAND_TYPE[cand.t] ?? 'host';
     const tcptype = proto === 'tcp' ? ' tcptype passive' : '';
+    // RFC 5245 requires raddr/rport on non-host candidates (srflx/relay/prflx)
+    const raddrPart = typ !== 'host' ? ' raddr 0.0.0.0 rport 0' : '';
     sdpLines.push(
-      `a=candidate:${cand.f} 1 ${proto} ${cand.p} ${cand.i} ${cand.o} typ ${typ}${tcptype} generation 0`,
+      `a=candidate:${cand.f} 1 ${proto} ${cand.p} ${cand.i} ${cand.o} typ ${typ}${raddrPart}${tcptype} generation 0`,
     );
   }
 
-  sdpLines.push('a=end-of-candidates');
+  // Note: Intentionally omit `a=end-of-candidates` so a waiting Guest keeps its ICE
+  // agent open for incoming Host packets instead of prematurely timing out to `failed`
+  // during the 10–30 second manual QR scan window.
+
+  const hasLanIpv4 = parsed.c.some((c) => isIpv4(c.i));
+  const hasMdnsOnly = parsed.c.length > 0 && parsed.c.every((c) => c.i.endsWith('.local'));
 
   return {
     kind,
     name: parsed.n || (kind === 'offer' ? 'Host' : 'Guest'),
     candidateCount: parsed.c.length,
+    hasLanIpv4,
+    hasMdnsOnly,
     sdp: {
       type: kind,
       sdp: `${sdpLines.join('\r\n')}\r\n`,

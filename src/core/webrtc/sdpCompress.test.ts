@@ -46,14 +46,17 @@ describe('sdpCompress', () => {
     const decoded = decompressSDP(encoded);
     expect(decoded.kind).toBe('offer');
     expect(decoded.name).toBe('Sam');
-    expect(decoded.candidateCount).toBe(1);
+    expect(decoded.hasLanIpv4).toBe(true);
+    expect(decoded.hasMdnsOnly).toBe(false);
+    expect(decoded.candidateCount).toBe(2);
     expect(decoded.sdp.type).toBe('offer');
     expect(decoded.sdp.sdp).toContain('m=application 9 UDP/DTLS/SCTP webrtc-datachannel');
     expect(decoded.sdp.sdp).toContain('a=ice-ufrag:AbCd');
     expect(decoded.sdp.sdp).toContain('a=ice-pwd:superSecretIcePassword123456');
     expect(decoded.sdp.sdp).toContain('192.168.1.42 54321 typ host');
+    expect(decoded.sdp.sdp).toContain('203.0.113.5 61234 typ srflx raddr 0.0.0.0 rport 0');
     expect(decoded.sdp.sdp).not.toContain('m=audio');
-    expect(decoded.sdp.sdp).not.toContain('typ srflx');
+    expect(decoded.sdp.sdp).not.toContain('a=end-of-candidates');
   });
 
   it('distinguishes Answer payloads cleanly', () => {

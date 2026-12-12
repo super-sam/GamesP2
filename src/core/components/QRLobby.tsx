@@ -76,6 +76,7 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
 
   useEffect(() => {
     let active = true;
+    let started = false;
     const scanner = new Html5Qrcode(containerId, { verbose: false });
 
     const startScanner = async () => {
@@ -94,6 +95,19 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
             // Frame had no QR — expected during continuous scan
           },
         );
+        started = true;
+        if (!active) {
+          try {
+            await scanner.stop();
+          } catch {
+            // ignore
+          }
+          try {
+            scanner.clear();
+          } catch {
+            // ignore
+          }
+        }
       } catch (err) {
         if (!active) return;
         const message =
@@ -107,16 +121,21 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
 
     return () => {
       active = false;
-      void scanner
-        .stop()
-        .catch(() => {})
-        .finally(() => {
-          try {
-            scanner.clear();
-          } catch {
-            // ignore DOM clear if unmounted
-          }
-        });
+      if (!started) return;
+      try {
+        void scanner
+          .stop()
+          .catch(() => {})
+          .finally(() => {
+            try {
+              scanner.clear();
+            } catch {
+              // ignore DOM clear if unmounted
+            }
+          });
+      } catch {
+        // ignore synchronous stop error if scanner never started
+      }
     };
   }, [containerId, handleCandidate]);
 
@@ -639,15 +658,38 @@ export function QRLobby({
             )}
 
             {hostStep === 'connecting' && (
-              <div className="flex flex-col items-center justify-center py-10 space-y-3 text-center">
-                <Loader2 className="h-9 w-9 animate-spin text-emerald-400" />
-                <div className="space-y-1">
+              <div className="flex flex-col items-center justify-center py-8 space-y-4 text-center">
+                {!snapshot.handshakeFailed ? (
+                  <Loader2 className="h-9 w-9 animate-spin text-emerald-400" />
+                ) : (
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-300">
+                    <WifiOff className="h-6 w-6" />
+                  </div>
+                )}
+                <div className="space-y-1.5">
                   <p className="text-base font-bold text-white">
-                    Handshaking with {lastJoinedName || 'friend'}...
+                    {snapshot.handshakeFailed
+                      ? `Could not connect to ${lastJoinedName || 'friend'}`
+                      : `Handshaking with ${lastJoinedName || 'friend'}...`}
                   </p>
                   <p className="text-xs text-slate-400">
-                    Opening direct local WebRTC DataChannels
+                    {snapshot.connectionStatus}
                   </p>
+                  {snapshot.handshakeHint && (
+                    <p className="mt-2 rounded-xl bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                      {snapshot.handshakeHint}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex w-full flex-col gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => void generateNextOffer()}
+                    className="tactile-btn w-full rounded-2xl bg-amber-400 px-4 py-3 text-xs font-bold text-slate-950 hover:bg-amber-300"
+                  >
+                    {snapshot.handshakeFailed ? 'Retry with Fresh QR' : 'Taking too long? Generate Fresh QR'}
+                  </button>
                 </div>
               </div>
             )}
@@ -778,9 +820,17 @@ export function QRLobby({
                 </div>
 
                 <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-                  <span className="inline-flex items-center gap-1.5 text-emerald-300">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Waiting for Host scan...
+                  <span
+                    className={`inline-flex items-center gap-1.5 ${
+                      snapshot.handshakeFailed ? 'text-rose-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {!snapshot.handshakeFailed && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    {snapshot.handshakeFailed
+                      ? 'Connection failed'
+                      : 'Waiting for Host scan...'}
                   </span>
                   <button
                     type="button"
@@ -800,6 +850,21 @@ export function QRLobby({
                     )}
                   </button>
                 </div>
+
+                {snapshot.handshakeHint && (
+                  <div className="space-y-2 pt-1 text-left">
+                    <p className="rounded-xl bg-amber-400/10 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                      {snapshot.handshakeHint}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleStartGuest}
+                      className="tactile-btn w-full rounded-2xl bg-cyan-400 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-cyan-300"
+                    >
+                      Scan New Host QR
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </main>

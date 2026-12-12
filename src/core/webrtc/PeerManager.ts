@@ -11,12 +11,12 @@ import {
   type SessionMode,
   type WireMessage,
 } from '../protocol/messages';
-import { compressSDP, decompressSDP } from './sdpCompress';
+import { compressSDPWithStats, decompressSDP } from './sdpCompress';
 
 export const MAX_PLAYERS = 4;
 const MAX_GUESTS = MAX_PLAYERS - 1;
-const ICE_GATHER_HARD_TIMEOUT_MS = 3200;
-const ICE_GATHER_SETTLE_AFTER_HOST_MS = 700;
+const ICE_GATHER_HARD_TIMEOUT_MS = 2800;
+const ICE_GATHER_SETTLE_AFTER_CANDIDATE_MS = 900;
 
 export interface PeerSnapshot {
   mode: SessionMode;
@@ -27,6 +27,8 @@ export interface PeerSnapshot {
   matchId: string;
   pendingPeerId: string | null;
   connectionStatus: string;
+  handshakeFailed: boolean;
+  handshakeHint: string | null;
 }
 
 export interface PeerEvents {
@@ -58,9 +60,46 @@ function makeId(prefix: string): string {
 }
 
 /**
- * Waits for ICE gathering on an offline RTCPeerConnection.
- * Resolves immediately on `complete`, shortly after local host candidates arrive,
- * or at the hard timeout so mobile browsers never stall waiting on unreachable STUN.
+ * Briefly requests and immediately releases camera access so Chrome/Safari unlock
+ * real local IPv4 LAN addresses (192.168.x.x / 10.x.x.x) instead of obfuscated
+ * `.local` mDNS hostnames that often fail across Android <-> iOS on Wi-Fi routers.
+ * Fails silently on camera-less devices or if permission is denied.
+ */
+async function warmUpLocalIpPermission(): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    return;
+  }
+  try {
+    const stream = await Promise.race([
+      navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (stream) {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+  } catch {
+    // Camera unavailable or denied — proceed cleanly with browser-default ICE candidates
+  }
+}
+
+/**
+ * Builds RTCConfiguration that is 100% offline-safe:
+ * - When offline (`!navigator.onLine`), uses `iceServers: []` (zero external traffic).
+ * - When online, includes a fast STUN server ONLY as a non-blocking backup alongside
+ *   prioritized local LAN host candidates (helps on Wi-Fi routers with AP isolation).
+ */
+function createRtcConfig(): RTCConfiguration {
+  const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+  return {
+    iceServers: isOnline ? [{ urls: 'stun:stun.l.google.com:19302' }] : [],
+    iceCandidatePoolSize: 0,
+  };
+}
+
+/**
+ * Waits for ICE gathering on an RTCPeerConnection.
+ * Resolves on `complete`, shortly after host/srflx candidates settle, or at the hard
+ * timeout so offline hotspot / airplane mode never stalls waiting on unreachable STUN.
  */
 function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
   if (pc.iceGatheringState === 'complete') {
@@ -94,7 +133,7 @@ function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
         return;
       }
       if (ev.candidate.candidate.includes('typ host') && !settleTimer) {
-        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_AFTER_HOST_MS);
+        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_AFTER_CANDIDATE_MS);
       }
     }
 
@@ -117,10 +156,13 @@ export class PeerManager {
   private activeGame: GameId | null = null;
   private matchId = makeId('m');
   private connectionStatus = 'Ready to pair';
+  private handshakeFailed = false;
+  private handshakeHint: string | null = null;
 
   // Host state
   private guestConnections = new Map<string, GuestConnection>();
   private pendingOffer: GuestConnection | null = null;
+  private connectingPeerId: string | null = null;
 
   // Guest state
   private hostPc: RTCPeerConnection | null = null;
@@ -159,6 +201,8 @@ export class PeerManager {
       matchId: this.matchId,
       pendingPeerId: this.pendingOffer?.peerId ?? null,
       connectionStatus: this.connectionStatus,
+      handshakeFailed: this.handshakeFailed,
+      handshakeHint: this.handshakeHint,
     };
   }
 
@@ -201,6 +245,8 @@ export class PeerManager {
     this.localPlayerId = makeId('host');
     this.roomName = roomName?.trim() || `${cleanName}'s Room`;
     this.activeGame = null;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
     this.players = [
       {
         id: this.localPlayerId,
@@ -229,6 +275,8 @@ export class PeerManager {
     this.localPlayerId = 'local-0';
     this.roomName = 'Pass & Play Table';
     this.activeGame = null;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
     this.players = finalNames.map((name, idx) => ({
       id: `local-${idx}`,
       name,
@@ -243,7 +291,12 @@ export class PeerManager {
   /**
    * Host generates a compressed QR offer string for the next Guest slot.
    */
-  public async createOfferForGuest(): Promise<{ pendingPeerId: string; offerCode: string }> {
+  public async createOfferForGuest(): Promise<{
+    pendingPeerId: string;
+    offerCode: string;
+    hasLanIpv4: boolean;
+    hasMdnsOnly: boolean;
+  }> {
     if (this.mode !== 'host') {
       throw new Error('Start hosting before generating a guest QR offer.');
     }
@@ -253,10 +306,14 @@ export class PeerManager {
     }
 
     this.cancelPendingOffer();
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
+
+    // Warm up camera permission so mobile browsers expose real 192.168.x.x LAN IPs
+    await warmUpLocalIpPermission();
 
     const peerId = makeId('guest');
-    // 100% offline: empty iceServers array forces purely local LAN / hotspot candidates
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection(createRtcConfig());
     const reliable = pc.createDataChannel('reliable', { ordered: true });
     const fast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
 
@@ -281,11 +338,18 @@ export class PeerManager {
     }
 
     const hostName = this.players[0]?.name || 'Host';
-    const offerCode = compressSDP(pc.localDescription, hostName);
-    this.connectionStatus = 'Offer QR ready — let guest scan it';
+    const compressed = compressSDPWithStats(pc.localDescription, hostName);
+    this.connectionStatus = compressed.hasLanIpv4
+      ? 'Offer QR ready (LAN IP detected)'
+      : 'Offer QR ready — let guest scan it';
     this.emitSnapshot();
 
-    return { pendingPeerId: peerId, offerCode };
+    return {
+      pendingPeerId: peerId,
+      offerCode: compressed.code,
+      hasLanIpv4: compressed.hasLanIpv4,
+      hasMdnsOnly: compressed.hasMdnsOnly,
+    };
   }
 
   /**
@@ -305,9 +369,12 @@ export class PeerManager {
     conn.name = decoded.name || conn.name;
     this.guestConnections.set(conn.peerId, conn);
     this.pendingOffer = null;
+    this.connectingPeerId = conn.peerId;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
 
     await conn.pc.setRemoteDescription(decoded.sdp);
-    this.connectionStatus = `Connecting to ${conn.name}...`;
+    this.connectionStatus = `Connecting to ${conn.name} (ICE: ${conn.pc.iceConnectionState})...`;
     this.emitSnapshot();
 
     return { guestName: conn.name, peerId: conn.peerId };
@@ -323,8 +390,24 @@ export class PeerManager {
         // ignore close errors
       }
       this.pendingOffer = null;
-      this.emitSnapshot();
     }
+    if (this.connectingPeerId) {
+      const stalled = this.guestConnections.get(this.connectingPeerId);
+      if (stalled && !stalled.connected) {
+        try {
+          stalled.reliable.close();
+          stalled.fast.close();
+          stalled.pc.close();
+        } catch {
+          // ignore
+        }
+        this.guestConnections.delete(this.connectingPeerId);
+      }
+      this.connectingPeerId = null;
+    }
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
+    this.emitSnapshot();
   }
 
   /**
@@ -333,7 +416,7 @@ export class PeerManager {
   public async acceptHostOffer(
     offerCode: string,
     guestName: string,
-  ): Promise<{ answerCode: string; hostName: string }> {
+  ): Promise<{ answerCode: string; hostName: string; hasLanIpv4: boolean }> {
     const decoded = decompressSDP(offerCode);
     if (decoded.kind !== 'offer') {
       throw new Error('Expected a Host Offer QR, but scanned an Answer QR.');
@@ -346,6 +429,8 @@ export class PeerManager {
     this.localPlayerId = makeId('guest');
     this.roomName = `${decoded.name}'s Room`;
     this.activeGame = null;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
     this.players = [
       {
         id: 'host-pending',
@@ -363,22 +448,26 @@ export class PeerManager {
       },
     ];
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection(createRtcConfig());
     this.hostPc = pc;
+
+    const markReliableOpen = () => {
+      this.handshakeFailed = false;
+      this.handshakeHint = null;
+      this.connectionStatus = 'Connected to Host!';
+      this.players = this.players.map((p) => (p.isHost ? { ...p, connected: true } : p));
+      this.sendReliable({
+        kind: 'SHELL_HELLO',
+        playerId: this.localPlayerId,
+        name: cleanName,
+      });
+      this.emitSnapshot();
+    };
 
     pc.ondatachannel = (ev) => {
       const ch = ev.channel;
       if (ch.label === 'reliable') {
         this.hostReliable = ch;
-        ch.onopen = () => {
-          this.connectionStatus = 'Connected to Host!';
-          this.sendReliable({
-            kind: 'SHELL_HELLO',
-            playerId: this.localPlayerId,
-            name: cleanName,
-          });
-          this.emitSnapshot();
-        };
         ch.onmessage = (msgEv) => {
           if (typeof msgEv.data === 'string') {
             this.handleIncomingMessage(msgEv.data, 'host');
@@ -389,6 +478,11 @@ export class PeerManager {
           this.players = this.players.map((p) => (p.isHost ? { ...p, connected: false } : p));
           this.emitSnapshot();
         };
+        if (ch.readyState === 'open') {
+          markReliableOpen();
+        } else {
+          ch.onopen = markReliableOpen;
+        }
       } else if (ch.label === 'fast') {
         this.hostFast = ch;
         ch.onmessage = (msgEv) => {
@@ -399,11 +493,31 @@ export class PeerManager {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      const ice = pc.iceConnectionState;
+      if (ice === 'connected' || ice === 'completed') {
+        this.connectionStatus = 'P2P Connected — opening game channel...';
+        this.emitSnapshot();
+      } else if (ice === 'failed') {
+        this.handshakeFailed = true;
+        this.handshakeHint =
+          'Could not reach Host over local Wi-Fi. Try connecting both phones to one phone\'s personal hotspot and scan again.';
+        this.connectionStatus = 'Connection failed — tap Back to retry';
+        this.emitSnapshot();
+      }
+    };
+
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
-        this.connectionStatus = 'P2P Connected (Offline LAN)';
+        this.connectionStatus = 'P2P Connected (Direct)';
         this.emitSnapshot();
-      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      } else if (pc.connectionState === 'failed') {
+        this.handshakeFailed = true;
+        this.handshakeHint =
+          'Direct P2P handshake failed. Ensure both devices are on the same hotspot or Wi-Fi without client isolation.';
+        this.connectionStatus = 'Connection failed — tap Back to retry';
+        this.emitSnapshot();
+      } else if (pc.connectionState === 'disconnected') {
         this.connectionStatus = 'Connection lost — return to lobby to re-pair';
         this.emitSnapshot();
       }
@@ -418,16 +532,26 @@ export class PeerManager {
       throw new Error('Failed to generate WebRTC Answer.');
     }
 
-    const answerCode = compressSDP(pc.localDescription, cleanName);
+    const compressed = compressSDPWithStats(pc.localDescription, cleanName);
     this.connectionStatus = 'Show this Answer QR to the Host';
     this.emitSnapshot();
 
-    return { answerCode, hostName: decoded.name || 'Host' };
+    return {
+      answerCode: compressed.code,
+      hostName: decoded.name || 'Host',
+      hasLanIpv4: compressed.hasLanIpv4,
+    };
   }
 
   private wireHostSidePeer(conn: GuestConnection) {
-    conn.reliable.onopen = () => {
+    const onReliableOpen = () => {
+      if (conn.connected) return;
       conn.connected = true;
+      if (this.connectingPeerId === conn.peerId) {
+        this.connectingPeerId = null;
+      }
+      this.handshakeFailed = false;
+      this.handshakeHint = null;
       this.registerOrUpdateGuest(conn.peerId, conn.name, true);
       this.connectionStatus = `${conn.name} joined!`;
       this.broadcastRoster();
@@ -437,6 +561,12 @@ export class PeerManager {
         this.events.onPeerConnected?.(player);
       }
     };
+
+    if (conn.reliable.readyState === 'open') {
+      onReliableOpen();
+    } else {
+      conn.reliable.onopen = onReliableOpen;
+    }
 
     conn.reliable.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
@@ -451,7 +581,17 @@ export class PeerManager {
     };
 
     const handleDisconnect = () => {
-      if (!conn.connected) return;
+      if (!conn.connected) {
+        // Initial handshake failed before DataChannel ever opened!
+        if (this.connectingPeerId === conn.peerId) {
+          this.handshakeFailed = true;
+          this.handshakeHint =
+            'Direct P2P connection failed. Make sure both phones are on the same hotspot or Wi-Fi (some home routers block device-to-device traffic — turning on one phone\'s hotspot fixes this instantly).';
+          this.connectionStatus = `Could not connect to ${conn.name}`;
+          this.emitSnapshot();
+        }
+        return;
+      }
       conn.connected = false;
       this.players = this.players.map((p) =>
         p.id === conn.peerId ? { ...p, connected: false } : p,
@@ -462,6 +602,22 @@ export class PeerManager {
     };
 
     conn.reliable.onclose = handleDisconnect;
+    conn.pc.oniceconnectionstatechange = () => {
+      const ice = conn.pc.iceConnectionState;
+      if (!conn.connected && this.connectingPeerId === conn.peerId) {
+        if (ice === 'checking') {
+          this.connectionStatus = `Connecting to ${conn.name} (ICE checking...)`;
+          this.emitSnapshot();
+        } else if (ice === 'connected' || ice === 'completed') {
+          this.connectionStatus = `ICE connected — opening game channels with ${conn.name}...`;
+          this.emitSnapshot();
+        } else if (ice === 'failed') {
+          handleDisconnect();
+        }
+      } else if (conn.connected && ice === 'failed') {
+        handleDisconnect();
+      }
+    };
     conn.pc.onconnectionstatechange = () => {
       if (conn.pc.connectionState === 'failed' || conn.pc.connectionState === 'disconnected') {
         handleDisconnect();
@@ -505,7 +661,6 @@ export class PeerManager {
         const conn = this.guestConnections.get(fromPeerId);
         if (conn) {
           conn.name = msg.name.trim() || conn.name;
-          // Keep the connection's canonical peerId or adopt guest's playerId cleanly
           const oldId = conn.peerId;
           if (msg.playerId && msg.playerId !== oldId) {
             this.guestConnections.delete(oldId);
@@ -566,7 +721,6 @@ export class PeerManager {
       }
 
       case 'GAME_STREAM': {
-        // Host relays drawing streams to all other guests for real-time collaborative visibility
         if (this.mode === 'host') {
           this.relayFastExcept(msg, fromPeerId);
         }
@@ -756,6 +910,8 @@ export class PeerManager {
     this.mode = 'idle';
     this.players = [];
     this.activeGame = null;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
     this.connectionStatus = 'Ready to pair';
     this.emitSnapshot();
   }
