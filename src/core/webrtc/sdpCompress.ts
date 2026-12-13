@@ -48,6 +48,7 @@ interface CompactSignalPayload {
 export interface DecodedSignal {
   kind: SignalKind;
   name: string;
+  mid: string;
   sdp: RTCSessionDescriptionInit;
   sdpWithoutCandidates: RTCSessionDescriptionInit;
   candidateLines: string[];
@@ -386,6 +387,7 @@ export function decompressSDP(encoded: string): DecodedSignal {
   return {
     kind,
     name: parsed.n || (kind === 'offer' ? 'Host' : 'Guest'),
+    mid: parsed.m,
     candidateCount: parsed.c.length,
     candidateIps: parsed.c.map((c) => c.i),
     candidateLines,

@@ -23,10 +23,13 @@ export interface HandshakeDiagnostics {
   remoteIps: string[];
   iceState: string;
   connState: string;
+  dtlsState: string;
+  candidatesAdded: number;
   pairsTried: number;
   requestsSent: number;
   responsesReceived: number;
   requestsReceived: number;
+  stateLog: string[];
 }
 
 export interface PeerSnapshot {
@@ -66,6 +69,9 @@ interface GuestConnection {
   name: string;
   localIps: string[];
   remoteIps: string[];
+  candidatesAdded: number;
+  stateLog: string[];
+  pollTimer: ReturnType<typeof setInterval> | null;
 }
 
 function makeId(prefix: string): string {
@@ -77,6 +83,9 @@ async function collectDiagnostics(
   pc: RTCPeerConnection,
   localIps: string[],
   remoteIps: string[],
+  candidatesAdded: number,
+  stateLog: string[],
+  prev: HandshakeDiagnostics | null,
 ): Promise<HandshakeDiagnostics> {
   let pairsTried = 0;
   let requestsSent = 0;
@@ -102,15 +111,21 @@ async function collectDiagnostics(
     // ignore stats errors on closed connections
   }
 
+  const dtlsState = pc.sctp?.transport?.state ?? 'none';
+
   return {
     localIps,
     remoteIps,
     iceState: pc.iceConnectionState,
     connState: pc.connectionState,
-    pairsTried,
-    requestsSent,
-    responsesReceived,
-    requestsReceived,
+    dtlsState,
+    candidatesAdded,
+    // Keep peak counters so Chrome pruning failed pairs never hides packets that were sent!
+    pairsTried: Math.max(pairsTried, prev?.pairsTried ?? 0),
+    requestsSent: Math.max(requestsSent, prev?.requestsSent ?? 0),
+    responsesReceived: Math.max(responsesReceived, prev?.responsesReceived ?? 0),
+    requestsReceived: Math.max(requestsReceived, prev?.requestsReceived ?? 0),
+    stateLog: stateLog.slice(-8),
   };
 }
 
@@ -233,7 +248,9 @@ export class PeerManager {
   private guestDeferredHostCandidates: string[] = [];
   private guestLocalIps: string[] = [];
   private guestRemoteIps: string[] = [];
-  private guestPingedHost = false;
+  private guestCandidatesAdded = 0;
+  private guestStateLog: string[] = [];
+  private guestPollTimer: ReturnType<typeof setInterval> | null = null;
 
   private events: PeerEvents;
   private snapshotListeners = new Set<(snapshot: PeerSnapshot) => void>();
@@ -299,6 +316,20 @@ export class PeerManager {
     this.events.onGameStream?.(msg);
     for (const listener of this.gameListeners) {
       listener.onGameStream?.(msg);
+    }
+  }
+
+  private stopGuestPoll() {
+    if (this.guestPollTimer) {
+      clearInterval(this.guestPollTimer);
+      this.guestPollTimer = null;
+    }
+  }
+
+  private stopConnPoll(conn: GuestConnection) {
+    if (conn.pollTimer) {
+      clearInterval(conn.pollTimer);
+      conn.pollTimer = null;
     }
   }
 
@@ -398,6 +429,9 @@ export class PeerManager {
       name: `Player ${this.players.length + 1}`,
       localIps: [],
       remoteIps: [],
+      candidatesAdded: 0,
+      stateLog: ['offer'],
+      pollTimer: null,
     };
 
     this.pendingOffer = conn;
@@ -447,14 +481,60 @@ export class PeerManager {
     const conn = this.pendingOffer;
     conn.name = decoded.name || conn.name;
     conn.remoteIps = decoded.candidateIps;
+    conn.stateLog.push('setRemote');
     this.guestConnections.set(conn.peerId, conn);
     this.pendingOffer = null;
     this.connectingPeerId = conn.peerId;
     this.handshakeFailed = false;
     this.handshakeHint = null;
+    this.diagnostics = null;
 
-    await conn.pc.setRemoteDescription(decoded.sdp);
-    this.diagnostics = await collectDiagnostics(conn.pc, conn.localIps, conn.remoteIps);
+    // Apply candidate-free Answer SDP first, then add each candidate explicitly via
+    // addIceCandidate so any single browser-rejected candidate cannot spoil the rest.
+    await conn.pc.setRemoteDescription(decoded.sdpWithoutCandidates);
+    for (const candLine of decoded.candidateLines) {
+      try {
+        await conn.pc.addIceCandidate({
+          candidate: candLine,
+          sdpMid: decoded.mid,
+          sdpMLineIndex: 0,
+        });
+        conn.candidatesAdded += 1;
+      } catch {
+        conn.stateLog.push('candErr');
+      }
+    }
+
+    // Poll getStats every 500ms while connecting so peak Sent/Recv and DTLS states are captured
+    this.stopConnPoll(conn);
+    conn.pollTimer = setInterval(() => {
+      if (conn.connected || conn.pc.connectionState === 'closed') {
+        this.stopConnPoll(conn);
+        return;
+      }
+      void collectDiagnostics(
+        conn.pc,
+        conn.localIps,
+        conn.remoteIps,
+        conn.candidatesAdded,
+        conn.stateLog,
+        this.diagnostics,
+      ).then((diag) => {
+        if (this.connectingPeerId === conn.peerId) {
+          this.diagnostics = diag;
+          this.emitSnapshot();
+        }
+      });
+    }, 500);
+
+    this.diagnostics = await collectDiagnostics(
+      conn.pc,
+      conn.localIps,
+      conn.remoteIps,
+      conn.candidatesAdded,
+      conn.stateLog,
+      null,
+    );
     this.connectionStatus = `Connecting to ${conn.name} (ICE: ${conn.pc.iceConnectionState})...`;
     this.emitSnapshot();
 
@@ -463,6 +543,7 @@ export class PeerManager {
 
   public cancelPendingOffer() {
     if (this.pendingOffer) {
+      this.stopConnPoll(this.pendingOffer);
       try {
         this.pendingOffer.reliable.close();
         this.pendingOffer.fast.close();
@@ -475,6 +556,7 @@ export class PeerManager {
     if (this.connectingPeerId) {
       const stalled = this.guestConnections.get(this.connectingPeerId);
       if (stalled && !stalled.connected) {
+        this.stopConnPoll(stalled);
         try {
           stalled.reliable.close();
           stalled.fast.close();
@@ -493,18 +575,17 @@ export class PeerManager {
   }
 
   /**
-   * Guest calls this (optional) right after Host scans the Answer QR to also initiate
-   * outbound UDP hole-punching toward the Host's candidates.
-   * On normal LANs, Guest already connects automatically via peer-reflexive (`prflx`)
-   * packets the instant Host scans without needing to tap this!
+   * Guest adds/re-adds Host candidates to initiate outbound UDP hole-punching
+   * (especially helpful on iOS Safari and strict NAT/Wi-Fi firewalls).
    */
   public async pingHostCandidates(): Promise<void> {
-    if (this.mode !== 'guest' || !this.hostPc || this.guestPingedHost) return;
-    this.guestPingedHost = true;
+    if (this.mode !== 'guest' || !this.hostPc) return;
     const pc = this.hostPc;
+    this.guestStateLog.push('pingHost');
     this.connectionStatus = 'Pinging Host candidates...';
     this.emitSnapshot();
 
+    let added = 0;
     for (const candLine of this.guestDeferredHostCandidates) {
       try {
         await pc.addIceCandidate({
@@ -512,11 +593,20 @@ export class PeerManager {
           sdpMid: '0',
           sdpMLineIndex: 0,
         });
+        added += 1;
       } catch {
-        // ignore individual candidate parse errors
+        this.guestStateLog.push('candErr');
       }
     }
-    this.diagnostics = await collectDiagnostics(pc, this.guestLocalIps, this.guestRemoteIps);
+    this.guestCandidatesAdded = Math.max(this.guestCandidatesAdded, added);
+    this.diagnostics = await collectDiagnostics(
+      pc,
+      this.guestLocalIps,
+      this.guestRemoteIps,
+      this.guestCandidatesAdded,
+      this.guestStateLog,
+      this.diagnostics,
+    );
     this.emitSnapshot();
   }
 
@@ -550,7 +640,8 @@ export class PeerManager {
     this.guestDeferredHostCandidates = decoded.candidateLines;
     this.guestRemoteIps = decoded.candidateIps;
     this.guestLocalIps = [];
-    this.guestPingedHost = false;
+    this.guestCandidatesAdded = 0;
+    this.guestStateLog = ['offerIn'];
 
     this.players = [
       {
@@ -573,8 +664,10 @@ export class PeerManager {
     this.hostPc = pc;
 
     const markReliableOpen = () => {
+      this.stopGuestPoll();
       this.handshakeFailed = false;
       this.handshakeHint = null;
+      this.guestStateLog.push('dcOpen');
       this.connectionStatus = 'Connected to Host!';
       this.players = this.players.map((p) => (p.isHost ? { ...p, connected: true } : p));
       this.sendReliable({
@@ -615,45 +708,56 @@ export class PeerManager {
     };
 
     const refreshGuestDiag = async () => {
-      this.diagnostics = await collectDiagnostics(pc, this.guestLocalIps, this.guestRemoteIps);
+      this.diagnostics = await collectDiagnostics(
+        pc,
+        this.guestLocalIps,
+        this.guestRemoteIps,
+        this.guestCandidatesAdded,
+        this.guestStateLog,
+        this.diagnostics,
+      );
       this.emitSnapshot();
     };
 
     pc.oniceconnectionstatechange = () => {
       const ice = pc.iceConnectionState;
+      this.guestStateLog.push(`ice:${ice}`);
       if (ice === 'connected' || ice === 'completed') {
         this.connectionStatus = 'P2P Connected — opening game channel...';
         void refreshGuestDiag();
       } else if (ice === 'failed') {
+        this.stopGuestPoll();
         this.handshakeFailed = true;
         this.handshakeHint =
-          'Could not reach Host over this network. Check the Diagnostics below to see if packets are being blocked by router client isolation.';
+          'Could not reach Host over this network. Check the Diagnostics below to see DTLS/ICE state and packet counts.';
         this.connectionStatus = 'Connection failed — tap Scan New Host QR';
+        void refreshGuestDiag();
+      } else {
         void refreshGuestDiag();
       }
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') {
+      const conn = pc.connectionState;
+      this.guestStateLog.push(`c:${conn}`);
+      if (conn === 'connected') {
         this.connectionStatus = 'P2P Connected (Direct)';
         void refreshGuestDiag();
-      } else if (pc.connectionState === 'failed') {
+      } else if (conn === 'failed') {
+        this.stopGuestPoll();
         this.handshakeFailed = true;
         this.handshakeHint =
-          'Direct P2P handshake failed. Check the Diagnostics below to see local/remote IPs and packet counts.';
+          'Direct P2P handshake failed. Check Diagnostics below for DTLS/ICE state and packet counts.';
         this.connectionStatus = 'Connection failed — tap Scan New Host QR';
         void refreshGuestDiag();
-      } else if (pc.connectionState === 'disconnected') {
-        this.connectionStatus = 'Connection lost — return to lobby to re-pair';
-        this.emitSnapshot();
+      } else if (conn === 'disconnected') {
+        this.connectionStatus = 'Connection interrupted — waiting to recover...';
+        void refreshGuestDiag();
       }
     };
 
-    // IMPORTANT: Apply the candidate-free Offer first so Guest does NOT start a
-    // 15-second ICE failure countdown while waiting for Host to scan the Answer QR!
-    // As soon as Host scans Guest's Answer QR, Host's incoming STUN packets connect
-    // immediately via peer-reflexive (prflx) candidates — and Guest can also tap
-    // "Host Scanned Me" to fire outbound hole-punching candidates on strict NATs.
+    // Set candidate-free Offer first, generate Answer + gather Guest candidates, then
+    // add Host candidates explicitly so iOS Safari opens outbound UDP pinholes too!
     await pc.setRemoteDescription(decoded.sdpWithoutCandidates);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
@@ -665,7 +769,41 @@ export class PeerManager {
 
     const compressed = compressSDPWithStats(pc.localDescription, cleanName);
     this.guestLocalIps = compressed.candidateIps;
-    this.diagnostics = await collectDiagnostics(pc, this.guestLocalIps, this.guestRemoteIps);
+
+    // Add Host's candidates explicitly now that Guest's Answer is ready.
+    // Because we keep `a=ice-options:trickle` and omit `a=end-of-candidates`,
+    // Guest initiates outbound UDP hole-punching (critical for iOS Safari) while
+    // staying open longer for Host's return scan.
+    for (const candLine of this.guestDeferredHostCandidates) {
+      try {
+        await pc.addIceCandidate({
+          candidate: candLine,
+          sdpMid: decoded.mid,
+          sdpMLineIndex: 0,
+        });
+        this.guestCandidatesAdded += 1;
+      } catch {
+        this.guestStateLog.push('candErr');
+      }
+    }
+
+    this.stopGuestPoll();
+    this.guestPollTimer = setInterval(() => {
+      if (pc.connectionState === 'connected' || pc.connectionState === 'closed') {
+        this.stopGuestPoll();
+        return;
+      }
+      void refreshGuestDiag();
+    }, 500);
+
+    this.diagnostics = await collectDiagnostics(
+      pc,
+      this.guestLocalIps,
+      this.guestRemoteIps,
+      this.guestCandidatesAdded,
+      this.guestStateLog,
+      null,
+    );
     this.connectionStatus = 'Show this Answer QR to the Host';
     this.emitSnapshot();
 
@@ -680,7 +818,9 @@ export class PeerManager {
   private wireHostSidePeer(conn: GuestConnection) {
     const onReliableOpen = () => {
       if (conn.connected) return;
+      this.stopConnPoll(conn);
       conn.connected = true;
+      conn.stateLog.push('dcOpen');
       if (this.connectingPeerId === conn.peerId) {
         this.connectingPeerId = null;
       }
@@ -715,16 +855,24 @@ export class PeerManager {
     };
 
     const refreshHostDiag = async () => {
-      this.diagnostics = await collectDiagnostics(conn.pc, conn.localIps, conn.remoteIps);
+      this.diagnostics = await collectDiagnostics(
+        conn.pc,
+        conn.localIps,
+        conn.remoteIps,
+        conn.candidatesAdded,
+        conn.stateLog,
+        this.diagnostics,
+      );
       this.emitSnapshot();
     };
 
-    const handleDisconnect = () => {
+    const handleTerminalFailure = () => {
+      this.stopConnPoll(conn);
       if (!conn.connected) {
         if (this.connectingPeerId === conn.peerId) {
           this.handshakeFailed = true;
           this.handshakeHint =
-            'Direct P2P connection failed. Check the Diagnostics below — if Sent > 0 and Recv = 0 on the same subnet, your Wi-Fi router has AP/Client Isolation enabled.';
+            'Direct P2P connection failed. Check Diagnostics below — if Sent > 0 and Recv = 0/0 on the same 192.168.1.x subnet, your Wi-Fi router has AP/Client Isolation enabled.';
           this.connectionStatus = `Could not connect to ${conn.name}`;
           void refreshHostDiag();
         }
@@ -739,9 +887,10 @@ export class PeerManager {
       this.emitSnapshot();
     };
 
-    conn.reliable.onclose = handleDisconnect;
+    conn.reliable.onclose = handleTerminalFailure;
     conn.pc.oniceconnectionstatechange = () => {
       const ice = conn.pc.iceConnectionState;
+      conn.stateLog.push(`ice:${ice}`);
       if (!conn.connected && this.connectingPeerId === conn.peerId) {
         if (ice === 'checking') {
           this.connectionStatus = `Connecting to ${conn.name} (ICE checking...)`;
@@ -750,15 +899,24 @@ export class PeerManager {
           this.connectionStatus = `ICE connected — opening game channels with ${conn.name}...`;
           void refreshHostDiag();
         } else if (ice === 'failed') {
-          handleDisconnect();
+          handleTerminalFailure();
+        } else {
+          void refreshHostDiag();
         }
       } else if (conn.connected && ice === 'failed') {
-        handleDisconnect();
+        handleTerminalFailure();
       }
     };
     conn.pc.onconnectionstatechange = () => {
-      if (conn.pc.connectionState === 'failed' || conn.pc.connectionState === 'disconnected') {
-        handleDisconnect();
+      const cState = conn.pc.connectionState;
+      conn.stateLog.push(`c:${cState}`);
+      // Only treat terminal 'failed' as fatal during handshake; 'disconnected' can be transient!
+      if (cState === 'failed') {
+        handleTerminalFailure();
+      } else if (conn.connected && cState === 'disconnected') {
+        handleTerminalFailure();
+      } else if (!conn.connected && this.connectingPeerId === conn.peerId) {
+        void refreshHostDiag();
       }
     };
   }
@@ -1008,8 +1166,10 @@ export class PeerManager {
   }
 
   public disconnectAll() {
+    this.stopGuestPoll();
     this.cancelPendingOffer();
     for (const conn of this.guestConnections.values()) {
+      this.stopConnPoll(conn);
       try {
         conn.reliable.close();
         conn.fast.close();
@@ -1054,7 +1214,8 @@ export class PeerManager {
     this.guestDeferredHostCandidates = [];
     this.guestLocalIps = [];
     this.guestRemoteIps = [];
-    this.guestPingedHost = false;
+    this.guestCandidatesAdded = 0;
+    this.guestStateLog = [];
     this.connectionStatus = 'Ready to pair';
     this.emitSnapshot();
   }

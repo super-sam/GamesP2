@@ -723,13 +723,14 @@ export function QRLobby({
                           : 'none (0)'}
                       </div>
                       <div>
-                        Remote:{' '}
+                        Remote ({snapshot.diagnostics.candidatesAdded} added):{' '}
                         {snapshot.diagnostics.remoteIps.length > 0
                           ? snapshot.diagnostics.remoteIps.join(', ')
                           : 'none (0)'}
                       </div>
                       <div>
-                        ICE: {snapshot.diagnostics.iceState} | Conn: {snapshot.diagnostics.connState}
+                        ICE: {snapshot.diagnostics.iceState} | DTLS: {snapshot.diagnostics.dtlsState}{' '}
+                        | Conn: {snapshot.diagnostics.connState}
                       </div>
                       <div>
                         Pairs: {snapshot.diagnostics.pairsTried} | Sent:{' '}
@@ -737,6 +738,11 @@ export function QRLobby({
                         {snapshot.diagnostics.responsesReceived}/
                         {snapshot.diagnostics.requestsReceived}
                       </div>
+                      {snapshot.diagnostics.stateLog.length > 0 && (
+                        <div className="text-slate-400">
+                          Log: {snapshot.diagnostics.stateLog.join(' → ')}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -929,17 +935,23 @@ export function QRLobby({
                         : 'none (0)'}
                     </div>
                     <div>
-                      Host:{' '}
+                      Host ({snapshot.diagnostics.candidatesAdded} added):{' '}
                       {snapshot.diagnostics.remoteIps.length > 0
                         ? snapshot.diagnostics.remoteIps.join(', ')
                         : 'none (0)'}
                     </div>
                     <div>
-                      ICE: {snapshot.diagnostics.iceState} | Sent:{' '}
+                      ICE: {snapshot.diagnostics.iceState} | DTLS: {snapshot.diagnostics.dtlsState}{' '}
+                      | Pairs: {snapshot.diagnostics.pairsTried} | Sent:{' '}
                       {snapshot.diagnostics.requestsSent} | Recv:{' '}
                       {snapshot.diagnostics.responsesReceived}/
                       {snapshot.diagnostics.requestsReceived}
                     </div>
+                    {snapshot.diagnostics.stateLog.length > 0 && (
+                      <div className="text-slate-400">
+                        Log: {snapshot.diagnostics.stateLog.join(' → ')}
+                      </div>
+                    )}
                   </div>
                 )}
 
