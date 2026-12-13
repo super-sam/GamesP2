@@ -12,9 +12,20 @@ import {
   type WireMessage,
 } from '../protocol/messages';
 import { compressSDPWithStats, decompressSDP } from './sdpCompress';
+import {
+  MqttRelayLink,
+  deriveRelayCredentials,
+  extractOfferSecrets,
+  type RelayChannelCredentials,
+} from './mqttRelay';
 
 export const MAX_PLAYERS = 4;
 const MAX_GUESTS = MAX_PLAYERS - 1;
+const RELAY_CONTROL_OPEN = '__GP2_RELAY_OPEN__';
+const RELAY_CONTROL_ACK = '__GP2_RELAY_ACK__';
+const HOST_RELAY_FALLBACK_DELAY_MS = 3500;
+const GUEST_RELAY_STANDBY_DELAY_MS = 2000;
+const HOST_RELAY_PROBE_INTERVAL_MS = 1200;
 
 export interface HandshakeDiagnostics {
   localIps: string[];
@@ -64,12 +75,18 @@ interface GuestConnection {
   reliable: RTCDataChannel;
   fast: RTCDataChannel;
   connected: boolean;
+  transport: 'webrtc' | 'relay';
   name: string;
   localIps: string[];
   remoteIps: string[];
   candidatesAdded: number;
   stateLog: string[];
   pollTimer: ReturnType<typeof setInterval> | null;
+  relayCreds: RelayChannelCredentials | null;
+  relay: MqttRelayLink | null;
+  relayTimer: ReturnType<typeof setTimeout> | null;
+  relayProbeTimer: ReturnType<typeof setInterval> | null;
+  relayFailed: boolean;
 }
 
 function makeId(prefix: string): string {
@@ -156,91 +173,35 @@ async function warmUpLocalIpPermission(): Promise<void> {
   }
 }
 
-const ICE_GATHER_HARD_TIMEOUT_MS = 3800;
-const ICE_GATHER_SETTLE_ONLINE_MS = 2200;
-const ICE_GATHER_SETTLE_OFFLINE_MS = 850;
-const ICE_GATHER_SETTLE_AFTER_RELAY_MS = 350;
-
-// Metered Open Relay public static-auth TURN (https://www.metered.ca/tools/openrelay/)
-// Used ONLY as a lowest-priority fallback when online AND direct LAN is blocked by AP isolation.
-const OPEN_RELAY_HOST = 'staticauth.openrelay.metered.ca';
-const OPEN_RELAY_SECRET = 'openrelayprojectsecret';
-
-async function buildOpenRelayTurnServers(): Promise<RTCIceServer[]> {
-  if (typeof crypto === 'undefined' || !crypto.subtle) {
-    return [];
-  }
-  try {
-    const expiry = Math.floor(Date.now() / 1000) + 3600;
-    const username = `${expiry}:gamesp2`;
-    const enc = new TextEncoder();
-    const key = await crypto.subtle.importKey(
-      'raw',
-      enc.encode(OPEN_RELAY_SECRET),
-      { name: 'HMAC', hash: 'SHA-1' },
-      false,
-      ['sign'],
-    );
-    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(username));
-    const bytes = new Uint8Array(sig);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    const credential = btoa(binary);
-
-    return [
-      {
-        urls: [
-          `turn:${OPEN_RELAY_HOST}:80`,
-          `turn:${OPEN_RELAY_HOST}:443`,
-          `turn:${OPEN_RELAY_HOST}:443?transport=tcp`,
-          `turns:${OPEN_RELAY_HOST}:443?transport=tcp`,
-        ],
-        username,
-        credential,
-      },
-    ];
-  } catch {
-    return [];
-  }
-}
+const ICE_GATHER_HARD_TIMEOUT_MS = 2200;
+const ICE_GATHER_SETTLE_MS = 850;
 
 /**
- * Builds RTCConfiguration that is 100% offline-safe AND AP-isolation resilient:
+ * Builds RTCConfiguration that is 100% offline-safe:
  * - When offline (`!navigator.onLine`), uses `iceServers: []` (zero external traffic).
- * - When online, adds STUN + Open Relay TURN (ports 80/443 UDP & TCP/TLS) ONLY as
- *   lowest-priority backup candidates behind direct LAN `host` candidates.
+ * - When online, adds fast Google STUN so direct NAT traversal works alongside local LAN `host`
+ *   candidates. If router/hotspot AP isolation blocks direct WebRTC UDP, PeerManager automatically
+ *   falls back to an end-to-end encrypted MQTT-over-WSS relay channel.
  */
-async function createRtcConfig(): Promise<RTCConfiguration> {
+function createRtcConfig(): RTCConfiguration {
   const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
   if (!isOnline) {
     return { iceServers: [], iceCandidatePoolSize: 0 };
   }
-  const turnServers = await buildOpenRelayTurnServers();
   return {
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun.relay.metered.ca:80' },
-      ...turnServers,
-    ],
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     iceCandidatePoolSize: 0,
   };
 }
 
 /**
  * Waits for ICE gathering on an RTCPeerConnection.
- * - Offline: settles ~850ms after local host candidate arrives.
- * - Online: allows up to ~2.2s after host candidate (or finishes 350ms after a TURN
- *   relay candidate arrives), capped at 3.8s so offline hotspots never stall.
+ * Resolves ~850ms after local host candidate arrives (capped at 2.2s) for snappy QR creation.
  */
 function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
   if (pc.iceGatheringState === 'complete') {
     return Promise.resolve();
   }
-
-  const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
-  const hostSettleMs = isOnline ? ICE_GATHER_SETTLE_ONLINE_MS : ICE_GATHER_SETTLE_OFFLINE_MS;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -268,12 +229,8 @@ function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
         finish();
         return;
       }
-      const line = ev.candidate.candidate;
-      if (line.includes('typ relay')) {
-        if (settleTimer) clearTimeout(settleTimer);
-        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_AFTER_RELAY_MS);
-      } else if (line.includes('typ host') && !settleTimer) {
-        settleTimer = setTimeout(finish, hostSettleMs);
+      if (ev.candidate.candidate.includes('typ host') && !settleTimer) {
+        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_MS);
       }
     }
 
@@ -285,8 +242,9 @@ function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
 /**
  * Star-topology WebRTC DataChannel manager (Host <-> up to 3 Guests)
  * with a reliable ordered channel for state/turns and a fast unreliable channel
- * for low-latency canvas strokes. Also powers offline Solo / Pass-and-Play mode
- * through the exact same interface so game modules remain transport-agnostic.
+ * for low-latency canvas strokes. Automatically falls back to an end-to-end
+ * encrypted online relay when online and router/hotspot AP isolation blocks
+ * direct LAN UDP, while staying 100% offline-first when offline.
  */
 export class PeerManager {
   private mode: SessionMode = 'idle';
@@ -309,6 +267,13 @@ export class PeerManager {
   private hostPc: RTCPeerConnection | null = null;
   private hostReliable: RTCDataChannel | null = null;
   private hostFast: RTCDataChannel | null = null;
+  private hostTransport: 'webrtc' | 'relay' = 'webrtc';
+  private hostRelayCreds: RelayChannelCredentials | null = null;
+  private hostRelay: MqttRelayLink | null = null;
+  private hostRelayTimer: ReturnType<typeof setTimeout> | null = null;
+  private hostRelayFailed = false;
+  private guestConnected = false;
+  private guestCleanName = 'Guest';
   private guestDeferredHostCandidates: string[] = [];
   private guestLocalIps: string[] = [];
   private guestRemoteIps: string[] = [];
@@ -390,10 +355,40 @@ export class PeerManager {
     }
   }
 
+  private stopGuestRelay() {
+    if (this.hostRelayTimer) {
+      clearTimeout(this.hostRelayTimer);
+      this.hostRelayTimer = null;
+    }
+    if (this.hostRelay) {
+      this.hostRelay.close();
+      this.hostRelay = null;
+    }
+  }
+
   private stopConnPoll(conn: GuestConnection) {
     if (conn.pollTimer) {
       clearInterval(conn.pollTimer);
       conn.pollTimer = null;
+    }
+  }
+
+  private stopConnRelayTimers(conn: GuestConnection) {
+    if (conn.relayTimer) {
+      clearTimeout(conn.relayTimer);
+      conn.relayTimer = null;
+    }
+    if (conn.relayProbeTimer) {
+      clearInterval(conn.relayProbeTimer);
+      conn.relayProbeTimer = null;
+    }
+  }
+
+  private stopConnRelay(conn: GuestConnection) {
+    this.stopConnRelayTimers(conn);
+    if (conn.relay) {
+      conn.relay.close();
+      conn.relay = null;
     }
   }
 
@@ -481,7 +476,7 @@ export class PeerManager {
     await warmUpLocalIpPermission();
 
     const peerId = makeId('guest');
-    const pc = new RTCPeerConnection(await createRtcConfig());
+    const pc = new RTCPeerConnection(createRtcConfig());
     const reliable = pc.createDataChannel('reliable', { ordered: true });
     const fast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
 
@@ -491,12 +486,18 @@ export class PeerManager {
       reliable,
       fast,
       connected: false,
+      transport: 'webrtc',
       name: `Player ${this.players.length + 1}`,
       localIps: [],
       remoteIps: [],
       candidatesAdded: 0,
       stateLog: ['offer'],
       pollTimer: null,
+      relayCreds: null,
+      relay: null,
+      relayTimer: null,
+      relayProbeTimer: null,
+      relayFailed: false,
     };
 
     this.pendingOffer = conn;
@@ -510,11 +511,22 @@ export class PeerManager {
       throw new Error('Failed to create local WebRTC offer.');
     }
 
+    const offerSecrets = extractOfferSecrets(pc.localDescription.sdp);
+    if (offerSecrets) {
+      conn.relayCreds = await deriveRelayCredentials(
+        offerSecrets.ufrag,
+        offerSecrets.pwd,
+        offerSecrets.fingerprint,
+      );
+    }
+
     const hostName = this.players[0]?.name || 'Host';
     const compressed = compressSDPWithStats(pc.localDescription, hostName);
+    const onlineRelayAvailable =
+      typeof navigator !== 'undefined' && navigator.onLine && conn.relayCreds !== null;
     conn.localIps = compressed.candidateIps;
-    this.connectionStatus = compressed.hasRelay
-      ? 'Offer QR ready (LAN + Relay fallback)'
+    this.connectionStatus = onlineRelayAvailable
+      ? 'Offer QR ready (Direct LAN + Encrypted Relay backup)'
       : compressed.hasLanIpv4
         ? `Offer QR ready (${compressed.candidateIps[0]})`
         : compressed.candidateCount === 0
@@ -527,7 +539,7 @@ export class PeerManager {
       offerCode: compressed.code,
       hasLanIpv4: compressed.hasLanIpv4,
       hasMdnsOnly: compressed.hasMdnsOnly,
-      hasRelay: compressed.hasRelay,
+      hasRelay: compressed.hasRelay || onlineRelayAvailable,
       candidateCount: compressed.candidateCount,
       candidateIps: compressed.candidateIps,
     };
@@ -535,6 +547,8 @@ export class PeerManager {
 
   /**
    * Host scans the Guest's Answer QR to complete the WebRTC P2P handshake.
+   * If direct LAN UDP is blocked while online (e.g. router/hotspot AP isolation),
+   * automatically activates the end-to-end encrypted relay fallback.
    */
   public async acceptGuestAnswer(answerCode: string): Promise<{ guestName: string; peerId: string }> {
     if (this.mode !== 'host' || !this.pendingOffer) {
@@ -571,6 +585,16 @@ export class PeerManager {
       } catch {
         conn.stateLog.push('candErr');
       }
+    }
+
+    // Schedule automatic encrypted online relay fallback if direct LAN P2P doesn't open quickly
+    if (typeof navigator !== 'undefined' && navigator.onLine && conn.relayCreds) {
+      this.stopConnRelayTimers(conn);
+      conn.relayTimer = setTimeout(() => {
+        if (!conn.connected && this.connectingPeerId === conn.peerId) {
+          this.activateHostRelayFallback(conn);
+        }
+      }, HOST_RELAY_FALLBACK_DELAY_MS);
     }
 
     // Poll getStats every 500ms while connecting so peak Sent/Recv and DTLS states are captured
@@ -612,6 +636,7 @@ export class PeerManager {
   public cancelPendingOffer() {
     if (this.pendingOffer) {
       this.stopConnPoll(this.pendingOffer);
+      this.stopConnRelay(this.pendingOffer);
       try {
         this.pendingOffer.reliable.close();
         this.pendingOffer.fast.close();
@@ -625,6 +650,7 @@ export class PeerManager {
       const stalled = this.guestConnections.get(this.connectingPeerId);
       if (stalled && !stalled.connected) {
         this.stopConnPoll(stalled);
+        this.stopConnRelay(stalled);
         try {
           stalled.reliable.close();
           stalled.fast.close();
@@ -700,6 +726,10 @@ export class PeerManager {
     const cleanName = guestName.trim() || 'Guest';
     this.mode = 'guest';
     this.localPlayerId = makeId('guest');
+    this.guestCleanName = cleanName;
+    this.guestConnected = false;
+    this.hostTransport = 'webrtc';
+    this.hostRelayFailed = false;
     this.roomName = `${decoded.name}'s Room`;
     this.activeGame = null;
     this.handshakeFailed = false;
@@ -710,6 +740,17 @@ export class PeerManager {
     this.guestLocalIps = [];
     this.guestCandidatesAdded = 0;
     this.guestStateLog = ['offerIn'];
+
+    const offerSecrets = decoded.sdpWithoutCandidates.sdp
+      ? extractOfferSecrets(decoded.sdpWithoutCandidates.sdp)
+      : null;
+    if (offerSecrets) {
+      this.hostRelayCreds = await deriveRelayCredentials(
+        offerSecrets.ufrag,
+        offerSecrets.pwd,
+        offerSecrets.fingerprint,
+      );
+    }
 
     this.players = [
       {
@@ -728,15 +769,19 @@ export class PeerManager {
       },
     ];
 
-    const pc = new RTCPeerConnection(await createRtcConfig());
+    const pc = new RTCPeerConnection(createRtcConfig());
     this.hostPc = pc;
 
     const markReliableOpen = () => {
+      if (this.guestConnected && this.hostTransport === 'relay') return;
       this.stopGuestPoll();
+      this.stopGuestRelay();
+      this.hostTransport = 'webrtc';
+      this.guestConnected = true;
       this.handshakeFailed = false;
       this.handshakeHint = null;
       this.guestStateLog.push('dcOpen');
-      this.connectionStatus = 'Connected to Host!';
+      this.connectionStatus = 'Connected to Host (Direct P2P)!';
       this.players = this.players.map((p) => (p.isHost ? { ...p, connected: true } : p));
       this.sendReliable({
         kind: 'SHELL_HELLO',
@@ -747,15 +792,19 @@ export class PeerManager {
     };
 
     pc.ondatachannel = (ev) => {
+      if (this.hostTransport === 'relay') return;
       const ch = ev.channel;
       if (ch.label === 'reliable') {
         this.hostReliable = ch;
         ch.onmessage = (msgEv) => {
+          if (this.hostTransport === 'relay') return;
           if (typeof msgEv.data === 'string') {
             this.handleIncomingMessage(msgEv.data, 'host');
           }
         };
         ch.onclose = () => {
+          if (this.hostTransport === 'relay') return;
+          this.guestConnected = false;
           this.connectionStatus = 'Disconnected from Host';
           this.players = this.players.map((p) => (p.isHost ? { ...p, connected: false } : p));
           this.emitSnapshot();
@@ -768,6 +817,7 @@ export class PeerManager {
       } else if (ch.label === 'fast') {
         this.hostFast = ch;
         ch.onmessage = (msgEv) => {
+          if (this.hostTransport === 'relay') return;
           if (typeof msgEv.data === 'string') {
             this.handleIncomingMessage(msgEv.data, 'host');
           }
@@ -776,6 +826,7 @@ export class PeerManager {
     };
 
     const refreshGuestDiag = async () => {
+      if (this.hostTransport === 'relay') return;
       this.diagnostics = await collectDiagnostics(
         pc,
         this.guestLocalIps,
@@ -787,37 +838,53 @@ export class PeerManager {
       this.emitSnapshot();
     };
 
+    const handleGuestWebRtcFailed = (reason: string) => {
+      if (this.hostTransport === 'relay' || this.guestConnected) return;
+      this.stopGuestPoll();
+      const canRelay =
+        typeof navigator !== 'undefined' &&
+        navigator.onLine &&
+        this.hostRelayCreds !== null &&
+        !this.hostRelayFailed;
+      if (canRelay) {
+        this.activateGuestRelayStandby();
+        this.connectionStatus = 'Direct LAN blocked — Encrypted Relay standing by for Host...';
+        void refreshGuestDiag();
+        return;
+      }
+      this.handshakeFailed = true;
+      this.handshakeHint = reason;
+      this.connectionStatus = 'Connection failed — tap Scan New Host QR';
+      void refreshGuestDiag();
+    };
+
     pc.oniceconnectionstatechange = () => {
+      if (this.hostTransport === 'relay') return;
       const ice = pc.iceConnectionState;
       this.guestStateLog.push(`ice:${ice}`);
       if (ice === 'connected' || ice === 'completed') {
         this.connectionStatus = 'P2P Connected — opening game channel...';
         void refreshGuestDiag();
       } else if (ice === 'failed') {
-        this.stopGuestPoll();
-        this.handshakeFailed = true;
-        this.handshakeHint =
-          'Could not reach Host over this network. Check the Diagnostics below to see DTLS/ICE state and packet counts.';
-        this.connectionStatus = 'Connection failed — tap Scan New Host QR';
-        void refreshGuestDiag();
+        handleGuestWebRtcFailed(
+          'Could not reach Host over this network. Check the Diagnostics below to see DTLS/ICE state and packet counts.',
+        );
       } else {
         void refreshGuestDiag();
       }
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.hostTransport === 'relay') return;
       const conn = pc.connectionState;
       this.guestStateLog.push(`c:${conn}`);
       if (conn === 'connected') {
         this.connectionStatus = 'P2P Connected (Direct)';
         void refreshGuestDiag();
       } else if (conn === 'failed') {
-        this.stopGuestPoll();
-        this.handshakeFailed = true;
-        this.handshakeHint =
-          'Direct P2P handshake failed. Check Diagnostics below for DTLS/ICE state and packet counts.';
-        this.connectionStatus = 'Connection failed — tap Scan New Host QR';
-        void refreshGuestDiag();
+        handleGuestWebRtcFailed(
+          'Direct P2P handshake failed. Check Diagnostics below for DTLS/ICE state and packet counts.',
+        );
       } else if (conn === 'disconnected') {
         this.connectionStatus = 'Connection interrupted — waiting to recover...';
         void refreshGuestDiag();
@@ -839,9 +906,6 @@ export class PeerManager {
     this.guestLocalIps = compressed.candidateIps;
 
     // Add Host's candidates explicitly now that Guest's Answer is ready.
-    // Because we keep `a=ice-options:trickle` and omit `a=end-of-candidates`,
-    // Guest initiates outbound UDP hole-punching (critical for iOS Safari) while
-    // staying open longer for Host's return scan.
     for (const candLine of this.guestDeferredHostCandidates) {
       try {
         await pc.addIceCandidate({
@@ -855,9 +919,19 @@ export class PeerManager {
       }
     }
 
+    // While online, quietly arm the encrypted MQTT relay standby after 2s so if Host's
+    // direct LAN UDP is blocked by AP isolation, Host can seamlessly promote to relay.
+    if (typeof navigator !== 'undefined' && navigator.onLine && this.hostRelayCreds) {
+      this.hostRelayTimer = setTimeout(() => {
+        if (!this.guestConnected && this.mode === 'guest') {
+          this.activateGuestRelayStandby();
+        }
+      }, GUEST_RELAY_STANDBY_DELAY_MS);
+    }
+
     this.stopGuestPoll();
     this.guestPollTimer = setInterval(() => {
-      if (pc.connectionState === 'connected' || pc.connectionState === 'closed') {
+      if (this.guestConnected || pc.connectionState === 'connected' || pc.connectionState === 'closed') {
         this.stopGuestPoll();
         return;
       }
@@ -883,25 +957,241 @@ export class PeerManager {
     };
   }
 
+  private activateGuestRelayStandby() {
+    if (this.guestConnected || this.hostRelay || !this.hostRelayCreds || this.mode !== 'guest') {
+      return;
+    }
+    if (this.hostRelayTimer) {
+      clearTimeout(this.hostRelayTimer);
+      this.hostRelayTimer = null;
+    }
+    this.guestStateLog.push('relayStandby');
+
+    const relay = new MqttRelayLink(this.hostRelayCreds, 'guest', {
+      onReady: () => {
+        if (this.hostRelay !== relay || this.mode !== 'guest') return;
+        this.guestStateLog.push('relayReady');
+        if (this.diagnostics) {
+          this.diagnostics = { ...this.diagnostics, stateLog: this.guestStateLog.slice(-8) };
+        }
+        this.emitSnapshot();
+      },
+      onMessage: (raw) => {
+        if (this.hostRelay !== relay || this.mode !== 'guest') return;
+        if (raw === RELAY_CONTROL_OPEN) {
+          relay.send(RELAY_CONTROL_ACK);
+          if (!this.guestConnected) {
+            this.promoteGuestToRelay();
+          } else {
+            this.sendReliable({
+              kind: 'SHELL_HELLO',
+              playerId: this.localPlayerId,
+              name: this.guestCleanName,
+            });
+          }
+          return;
+        }
+        if (raw === RELAY_CONTROL_ACK) return;
+        if (!this.guestConnected) {
+          this.promoteGuestToRelay();
+        }
+        this.handleIncomingMessage(raw, 'host');
+      },
+      onError: () => {
+        if (this.hostRelay !== relay) return;
+        this.hostRelayFailed = true;
+        this.guestStateLog.push('relayErr');
+        if (this.diagnostics) {
+          this.diagnostics = { ...this.diagnostics, stateLog: this.guestStateLog.slice(-8) };
+        }
+        if (
+          !this.guestConnected &&
+          this.hostPc &&
+          (this.hostPc.iceConnectionState === 'failed' || this.hostPc.connectionState === 'failed')
+        ) {
+          this.handshakeFailed = true;
+          this.handshakeHint =
+            'Direct P2P was blocked by this network and the encrypted online relay was unreachable.';
+          this.connectionStatus = 'Connection failed — tap Scan New Host QR';
+        }
+        this.emitSnapshot();
+      },
+      onClose: () => {
+        if (this.hostRelay !== relay) return;
+        if (this.guestConnected && this.hostTransport === 'relay') {
+          this.guestConnected = false;
+          this.connectionStatus = 'Disconnected from Host';
+          this.players = this.players.map((p) => (p.isHost ? { ...p, connected: false } : p));
+          this.emitSnapshot();
+        }
+      },
+    });
+
+    this.hostRelay = relay;
+    relay.connect();
+  }
+
+  private promoteGuestToRelay() {
+    this.stopGuestPoll();
+    this.hostTransport = 'relay';
+    this.guestConnected = true;
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
+    this.guestStateLog.push('relayOpen');
+    // Quietly retire the blocked WebRTC connection now that encrypted relay is active
+    if (this.hostPc) {
+      try {
+        this.hostPc.close();
+      } catch {
+        // ignore
+      }
+      this.hostPc = null;
+      this.hostReliable = null;
+      this.hostFast = null;
+    }
+    this.connectionStatus = 'Connected to Host (Encrypted Relay)!';
+    this.players = this.players.map((p) => (p.isHost ? { ...p, connected: true } : p));
+    this.sendReliable({
+      kind: 'SHELL_HELLO',
+      playerId: this.localPlayerId,
+      name: this.guestCleanName,
+    });
+    this.emitSnapshot();
+  }
+
+  private markHostPeerConnected(conn: GuestConnection, transport: 'webrtc' | 'relay') {
+    if (conn.connected) return;
+    this.stopConnPoll(conn);
+    conn.transport = transport;
+    conn.connected = true;
+
+    if (transport === 'webrtc') {
+      this.stopConnRelay(conn);
+      conn.stateLog.push('dcOpen');
+    } else {
+      this.stopConnRelayTimers(conn);
+      conn.stateLog.push('relayOpen');
+      try {
+        conn.pc.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.connectingPeerId === conn.peerId) {
+      this.connectingPeerId = null;
+    }
+    this.handshakeFailed = false;
+    this.handshakeHint = null;
+    this.registerOrUpdateGuest(conn.peerId, conn.name, true);
+    this.connectionStatus =
+      transport === 'relay'
+        ? `${conn.name} joined (Encrypted Relay)!`
+        : `${conn.name} joined!`;
+    this.broadcastRoster();
+    this.emitSnapshot();
+    const player = this.players.find((p) => p.id === conn.peerId);
+    if (player) {
+      this.events.onPeerConnected?.(player);
+    }
+  }
+
+  private activateHostRelayFallback(conn: GuestConnection) {
+    if (conn.connected || conn.relay || !conn.relayCreds || this.mode !== 'host') {
+      return;
+    }
+    this.stopConnRelayTimers(conn);
+    conn.stateLog.push('relayTry');
+    if (this.diagnostics) {
+      this.diagnostics = { ...this.diagnostics, stateLog: conn.stateLog.slice(-8) };
+    }
+    this.connectionStatus = `Direct LAN blocked — switching ${conn.name} to Encrypted Relay...`;
+    this.emitSnapshot();
+
+    const relay = new MqttRelayLink(conn.relayCreds, 'host', {
+      onReady: () => {
+        if (conn.relay !== relay || conn.connected) return;
+        conn.stateLog.push('relaySub');
+        if (this.diagnostics) {
+          this.diagnostics = { ...this.diagnostics, stateLog: conn.stateLog.slice(-8) };
+        }
+        relay.send(RELAY_CONTROL_OPEN);
+        let probes = 0;
+        conn.relayProbeTimer = setInterval(() => {
+          if (conn.connected || conn.relay !== relay || probes >= 12) {
+            if (conn.relayProbeTimer) {
+              clearInterval(conn.relayProbeTimer);
+              conn.relayProbeTimer = null;
+            }
+            if (!conn.connected && conn.relay === relay && this.connectingPeerId === conn.peerId) {
+              conn.relayFailed = true;
+              this.handshakeFailed = true;
+              this.handshakeHint =
+                'Encrypted online relay timed out waiting for Guest. Ensure both phones are online and keep the Guest Answer QR open.';
+              this.connectionStatus = `Could not reach ${conn.name}`;
+              this.emitSnapshot();
+            }
+            return;
+          }
+          probes += 1;
+          relay.send(RELAY_CONTROL_OPEN);
+        }, HOST_RELAY_PROBE_INTERVAL_MS);
+        this.emitSnapshot();
+      },
+      onMessage: (raw) => {
+        if (conn.relay !== relay) return;
+        if (raw === RELAY_CONTROL_OPEN) return;
+        if (raw === RELAY_CONTROL_ACK) {
+          this.markHostPeerConnected(conn, 'relay');
+          return;
+        }
+        if (!conn.connected) {
+          this.markHostPeerConnected(conn, 'relay');
+        }
+        this.handleIncomingMessage(raw, conn.peerId);
+      },
+      onError: () => {
+        if (conn.relay !== relay) return;
+        conn.relayFailed = true;
+        conn.stateLog.push('relayErr');
+        if (this.diagnostics) {
+          this.diagnostics = { ...this.diagnostics, stateLog: conn.stateLog.slice(-8) };
+        }
+        this.stopConnRelayTimers(conn);
+        if (
+          !conn.connected &&
+          this.connectingPeerId === conn.peerId &&
+          (conn.pc.iceConnectionState === 'failed' || conn.pc.connectionState === 'failed')
+        ) {
+          this.handshakeFailed = true;
+          this.handshakeHint =
+            'Direct P2P was blocked by AP Isolation and the encrypted online relay was unreachable.';
+          this.connectionStatus = `Could not connect to ${conn.name}`;
+        }
+        this.emitSnapshot();
+      },
+      onClose: () => {
+        if (conn.relay !== relay) return;
+        if (conn.connected && conn.transport === 'relay') {
+          conn.connected = false;
+          this.players = this.players.map((p) =>
+            p.id === conn.peerId ? { ...p, connected: false } : p,
+          );
+          this.connectionStatus = `${conn.name} disconnected`;
+          this.broadcastRoster();
+          this.emitSnapshot();
+        }
+      },
+    });
+
+    conn.relay = relay;
+    relay.connect();
+  }
+
   private wireHostSidePeer(conn: GuestConnection) {
     const onReliableOpen = () => {
-      if (conn.connected) return;
-      this.stopConnPoll(conn);
-      conn.connected = true;
-      conn.stateLog.push('dcOpen');
-      if (this.connectingPeerId === conn.peerId) {
-        this.connectingPeerId = null;
-      }
-      this.handshakeFailed = false;
-      this.handshakeHint = null;
-      this.registerOrUpdateGuest(conn.peerId, conn.name, true);
-      this.connectionStatus = `${conn.name} joined!`;
-      this.broadcastRoster();
-      this.emitSnapshot();
-      const player = this.players.find((p) => p.id === conn.peerId);
-      if (player) {
-        this.events.onPeerConnected?.(player);
-      }
+      if (conn.transport === 'relay') return;
+      this.markHostPeerConnected(conn, 'webrtc');
     };
 
     if (conn.reliable.readyState === 'open') {
@@ -911,18 +1201,21 @@ export class PeerManager {
     }
 
     conn.reliable.onmessage = (ev) => {
+      if (conn.transport === 'relay') return;
       if (typeof ev.data === 'string') {
         this.handleIncomingMessage(ev.data, conn.peerId);
       }
     };
 
     conn.fast.onmessage = (ev) => {
+      if (conn.transport === 'relay') return;
       if (typeof ev.data === 'string') {
         this.handleIncomingMessage(ev.data, conn.peerId);
       }
     };
 
     const refreshHostDiag = async () => {
+      if (conn.transport === 'relay') return;
       this.diagnostics = await collectDiagnostics(
         conn.pc,
         conn.localIps,
@@ -935,12 +1228,23 @@ export class PeerManager {
     };
 
     const handleTerminalFailure = () => {
+      if (conn.transport === 'relay') return;
       this.stopConnPoll(conn);
       if (!conn.connected) {
         if (this.connectingPeerId === conn.peerId) {
+          const canRelay =
+            typeof navigator !== 'undefined' &&
+            navigator.onLine &&
+            conn.relayCreds !== null &&
+            !conn.relayFailed;
+          if (canRelay) {
+            this.activateHostRelayFallback(conn);
+            void refreshHostDiag();
+            return;
+          }
           this.handshakeFailed = true;
           this.handshakeHint =
-            'Direct P2P connection failed. Check Diagnostics below — if Sent > 0 and Recv = 0/0 on the same 192.168.1.x subnet, your Wi-Fi router has AP/Client Isolation enabled.';
+            'Direct P2P connection failed. Check Diagnostics below — if Sent > 0 and Recv = 0/0 on the same subnet, your Wi-Fi router or hotspot has AP/Client Isolation enabled.';
           this.connectionStatus = `Could not connect to ${conn.name}`;
           void refreshHostDiag();
         }
@@ -957,6 +1261,7 @@ export class PeerManager {
 
     conn.reliable.onclose = handleTerminalFailure;
     conn.pc.oniceconnectionstatechange = () => {
+      if (conn.transport === 'relay') return;
       const ice = conn.pc.iceConnectionState;
       conn.stateLog.push(`ice:${ice}`);
       if (!conn.connected && this.connectingPeerId === conn.peerId) {
@@ -976,6 +1281,7 @@ export class PeerManager {
       }
     };
     conn.pc.onconnectionstatechange = () => {
+      if (conn.transport === 'relay') return;
       const cState = conn.pc.connectionState;
       conn.stateLog.push(`c:${cState}`);
       // Only treat terminal 'failed' as fatal during handshake; 'disconnected' can be transient!
@@ -1127,18 +1433,35 @@ export class PeerManager {
     this.emitSnapshot();
   }
 
+  private sendRawToGuest(conn: GuestConnection, raw: string, preferFast: boolean) {
+    if (conn.transport === 'relay') {
+      conn.relay?.send(raw);
+      return;
+    }
+    const ch = preferFast && conn.fast.readyState === 'open' ? conn.fast : conn.reliable;
+    if (ch.readyState === 'open') {
+      ch.send(raw);
+    }
+  }
+
   public removeGuest(peerId: string) {
     if (this.mode !== 'host') return;
     const conn = this.guestConnections.get(peerId);
     if (conn) {
-      if (conn.reliable.readyState === 'open') {
-        conn.reliable.send(
-          encodeMessage({ kind: 'SHELL_KICK', reason: 'Removed by Host' }),
-        );
+      this.sendRawToGuest(
+        conn,
+        encodeMessage({ kind: 'SHELL_KICK', reason: 'Removed by Host' }),
+        false,
+      );
+      this.stopConnPoll(conn);
+      this.stopConnRelay(conn);
+      try {
+        conn.reliable.close();
+        conn.fast.close();
+        conn.pc.close();
+      } catch {
+        // ignore
       }
-      conn.reliable.close();
-      conn.fast.close();
-      conn.pc.close();
       this.guestConnections.delete(peerId);
     }
     this.players = this.players.filter((p) => p.id !== peerId);
@@ -1191,12 +1514,12 @@ export class PeerManager {
     const raw = encodeMessage(msg);
     if (this.mode === 'host') {
       for (const conn of this.guestConnections.values()) {
-        if (conn.reliable.readyState === 'open') {
-          conn.reliable.send(raw);
-        }
+        this.sendRawToGuest(conn, raw, false);
       }
     } else if (this.mode === 'guest') {
-      if (this.hostReliable && this.hostReliable.readyState === 'open') {
+      if (this.hostTransport === 'relay') {
+        this.hostRelay?.send(raw);
+      } else if (this.hostReliable && this.hostReliable.readyState === 'open') {
         this.hostReliable.send(raw);
       }
     }
@@ -1206,12 +1529,13 @@ export class PeerManager {
     const raw = encodeMessage(msg);
     if (this.mode === 'host') {
       for (const conn of this.guestConnections.values()) {
-        const ch = conn.fast.readyState === 'open' ? conn.fast : conn.reliable;
-        if (ch.readyState === 'open') {
-          ch.send(raw);
-        }
+        this.sendRawToGuest(conn, raw, true);
       }
     } else if (this.mode === 'guest') {
+      if (this.hostTransport === 'relay') {
+        this.hostRelay?.send(raw);
+        return;
+      }
       const ch =
         this.hostFast && this.hostFast.readyState === 'open'
           ? this.hostFast
@@ -1226,18 +1550,17 @@ export class PeerManager {
     const raw = encodeMessage(msg);
     for (const [peerId, conn] of this.guestConnections.entries()) {
       if (peerId === excludePeerId) continue;
-      const ch = conn.fast.readyState === 'open' ? conn.fast : conn.reliable;
-      if (ch.readyState === 'open') {
-        ch.send(raw);
-      }
+      this.sendRawToGuest(conn, raw, true);
     }
   }
 
   public disconnectAll() {
     this.stopGuestPoll();
+    this.stopGuestRelay();
     this.cancelPendingOffer();
     for (const conn of this.guestConnections.values()) {
       this.stopConnPoll(conn);
+      this.stopConnRelay(conn);
       try {
         conn.reliable.close();
         conn.fast.close();
@@ -1279,6 +1602,10 @@ export class PeerManager {
     this.handshakeFailed = false;
     this.handshakeHint = null;
     this.diagnostics = null;
+    this.hostTransport = 'webrtc';
+    this.hostRelayCreds = null;
+    this.hostRelayFailed = false;
+    this.guestConnected = false;
     this.guestDeferredHostCandidates = [];
     this.guestLocalIps = [];
     this.guestRemoteIps = [];

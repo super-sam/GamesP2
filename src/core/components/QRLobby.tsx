@@ -1037,7 +1037,9 @@ export function QRLobby({
                     )}
                     {snapshot.handshakeFailed
                       ? 'Connection failed'
-                      : 'Waiting for Host scan...'}
+                      : snapshot.connectionStatus.includes('Relay')
+                        ? 'Encrypted Relay ready — waiting for Host...'
+                        : 'Waiting for Host scan...'}
                   </span>
                   <button
                     type="button"
