@@ -763,13 +763,11 @@ export function QRLobby({
 
                 <div className="flex items-center justify-between text-xs text-slate-400 px-1">
                   <span>
-                    {offerDiag?.hasRelay && offerDiag.hasLanIpv4
-                      ? `LAN + Relay ready (${offerCode.length}c)`
+                    {offerDiag?.hasLanIpv4 && offerDiag.firstIp
+                      ? `LAN: ${offerDiag.firstIp} (${offerCode.length}c)`
                       : offerDiag?.hasRelay
-                        ? `Relay ready (${offerCode.length}c)`
-                        : offerDiag?.hasLanIpv4 && offerDiag.firstIp
-                          ? `LAN IP: ${offerDiag.firstIp} (${offerCode.length}c)`
-                          : `Compressed SDP (${offerCode.length} chars)`}
+                        ? `No LAN IP · Relay ready (${offerCode.length}c)`
+                        : `Compressed SDP (${offerCode.length} chars)`}
                   </span>
                   <button
                     type="button"
@@ -872,6 +870,10 @@ export function QRLobby({
                       <div>
                         ICE: {snapshot.diagnostics.iceState} | DTLS: {snapshot.diagnostics.dtlsState}{' '}
                         | Conn: {snapshot.diagnostics.connState}
+                        {snapshot.diagnostics.localNetworkPerm &&
+                        snapshot.diagnostics.localNetworkPerm !== 'unsupported'
+                          ? ` | LNA: ${snapshot.diagnostics.localNetworkPerm}`
+                          : ''}
                       </div>
                       <div>
                         Pairs: {snapshot.diagnostics.pairsTried} | Sent:{' '}
@@ -1090,6 +1092,10 @@ export function QRLobby({
                       {snapshot.diagnostics.requestsSent} | Recv:{' '}
                       {snapshot.diagnostics.responsesReceived}/
                       {snapshot.diagnostics.requestsReceived}
+                      {snapshot.diagnostics.localNetworkPerm &&
+                      snapshot.diagnostics.localNetworkPerm !== 'unsupported'
+                        ? ` | LNA: ${snapshot.diagnostics.localNetworkPerm}`
+                        : ''}
                     </div>
                     {snapshot.diagnostics.stateLog.length > 0 && (
                       <div className="text-slate-400">

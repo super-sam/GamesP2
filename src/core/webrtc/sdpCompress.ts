@@ -177,8 +177,13 @@ const CAND_CODE_TO_CHAR: Record<number, string> = {
   3: 'x',
 };
 
-function isPrivateIpv4(ip: string): boolean {
+export function isPrivateIpv4(ip: string): boolean {
   return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
+}
+
+/** Carrier-Grade NAT range (100.64.0.0/10), typically cellular mobile data on Android/iOS. */
+export function isCgnatIpv4(ip: string): boolean {
+  return /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip);
 }
 
 function isIpv4(ip: string): boolean {
@@ -275,11 +280,14 @@ function parseCandidateLine(line: string): CompactCandidate | null {
 
 function scoreCandidate(c: CompactCandidate): number {
   if (c.t === 'h' && c.r === 'u') {
-    if (isPrivateIpv4(c.i)) return 100;
+    if (c.i.startsWith('192.168.')) return 115;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(c.i)) return 108;
+    if (c.i.startsWith('10.')) return 102;
+    if (isCgnatIpv4(c.i)) return 65;
     if (isIpv4(c.i)) return 85;
     if (c.i.endsWith('.local')) return 55;
     // IPv6 host
-    return 70;
+    return 60;
   }
   if (c.t === 's' && c.r === 'u') return 45;
   if (c.t === 'h') return 35;
@@ -297,13 +305,20 @@ function filterCandidates(candidates: CompactCandidate[]): CompactCandidate[] {
     }
   }
 
-  // 1. Prioritize local UDP host candidates (100% offline LAN / open Wi-Fi).
-  // When IPv4 LAN candidates exist, prefer up to 2 IPv4 hosts (4 bytes each!) and skip long IPv6/mDNS strings.
+  // 1. Prioritize local UDP host candidates (100% offline LAN / open Wi-Fi / hotspot).
+  // Keep up to 4 IPv4 hosts (only 7 bytes each!) so dual-SIM / VPN interfaces never crowd out wlan0.
   const allUdpHost = unique
     .filter((c) => c.t === 'h' && c.r === 'u')
     .sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
   const ipv4UdpHost = allUdpHost.filter((c) => isIpv4(c.i));
-  const udpHost = ipv4UdpHost.length > 0 ? ipv4UdpHost.slice(0, 2) : allUdpHost.slice(0, 2);
+  const hasPrivateLan = ipv4UdpHost.some((c) => isPrivateIpv4(c.i));
+  const mdnsBackup = !hasPrivateLan
+    ? allUdpHost.filter((c) => c.i.endsWith('.local')).slice(0, 1)
+    : [];
+  const udpHost =
+    ipv4UdpHost.length > 0
+      ? [...ipv4UdpHost.slice(0, 4), ...mdnsBackup]
+      : allUdpHost.slice(0, 2);
 
   // 2. Keep 1 srflx candidate (prefer IPv4) for direct NAT traversal
   const udpSrflx = unique
@@ -570,7 +585,7 @@ export function compressSDPWithStats(
   }
 
   const keptCandidates = filterCandidates(parsedCandidates);
-  const hasLanIpv4 = keptCandidates.some((c) => c.t === 'h' && isIpv4(c.i));
+  const hasLanIpv4 = keptCandidates.some((c) => c.t === 'h' && isPrivateIpv4(c.i));
   const hasMdnsOnly =
     keptCandidates.length > 0 && keptCandidates.every((c) => c.i.endsWith('.local'));
   const hasRelay = keptCandidates.some((c) => c.t === 'r');
@@ -655,7 +670,7 @@ function buildDecodedSignal(parsed: CompactSignalPayload): DecodedSignal {
     sdpLines.push(`a=${line}`);
   }
 
-  const hasLanIpv4 = parsed.c.some((c) => c.t === 'h' && isIpv4(c.i));
+  const hasLanIpv4 = parsed.c.some((c) => c.t === 'h' && isPrivateIpv4(c.i));
   const hasMdnsOnly = parsed.c.length > 0 && parsed.c.every((c) => c.i.endsWith('.local'));
   const hasRelay = parsed.c.some((c) => c.t === 'r');
 

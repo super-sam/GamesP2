@@ -85,4 +85,43 @@ describe('sdpCompress', () => {
     expect(decoded.sdp.sdp).toContain('192.168.1.42 54321 typ host');
     expect(decoded.sdp.sdp).toContain('198.51.100.10 51234 typ relay raddr 0.0.0.0 rport 0');
   });
+
+  it('prioritizes Wi-Fi LAN IPv4 ahead of cellular CGNAT and retains up to 4 IPv4 hosts', () => {
+    const baseWithoutCands = SAMPLE_OFFER_SDP.split('\r\n')
+      .filter((l) => !l.startsWith('a=candidate:'))
+      .join('\r\n');
+    const multiNicSdp = [
+      baseWithoutCands,
+      'a=candidate:1 1 udp 2122260223 100.79.5.7 50001 typ host generation 0',
+      'a=candidate:2 1 udp 2122260222 10.238.65.163 50002 typ host generation 0',
+      'a=candidate:3 1 udp 2122260221 172.20.10.4 50003 typ host generation 0',
+      'a=candidate:4 1 udp 2122260220 192.168.43.18 50004 typ host generation 0',
+    ].join('\r\n');
+
+    const encoded = compressSDP({ type: 'offer', sdp: multiNicSdp }, 'Supratim');
+    const decoded = decompressSDP(encoded);
+    expect(decoded.hasLanIpv4).toBe(true);
+    expect(decoded.candidateIps).toEqual([
+      '192.168.43.18',
+      '172.20.10.4',
+      '10.238.65.163',
+      '100.79.5.7',
+    ]);
+  });
+
+  it('does not misclassify cellular CGNAT-only candidates as a Wi-Fi LAN IPv4', () => {
+    const baseWithoutCands = SAMPLE_OFFER_SDP.split('\r\n')
+      .filter((l) => !l.startsWith('a=candidate:'))
+      .join('\r\n');
+    const cgnatOnlySdp = [
+      baseWithoutCands,
+      'a=candidate:1 1 udp 2122260223 100.76.82.165 50001 typ host generation 0',
+      'a=candidate:2 1 udp 2113937151 abcdef.local 50002 typ host generation 0',
+    ].join('\r\n');
+
+    const decoded = decompressSDP(compressSDP({ type: 'offer', sdp: cgnatOnlySdp }, 'Joey'));
+    expect(decoded.hasLanIpv4).toBe(false);
+    expect(decoded.candidateIps).toContain('100.76.82.165');
+    expect(decoded.candidateIps).toContain('abcdef.local');
+  });
 });

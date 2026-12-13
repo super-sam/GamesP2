@@ -11,7 +11,7 @@ import {
   type SessionMode,
   type WireMessage,
 } from '../protocol/messages';
-import { compressSDPWithStats, decompressSDP } from './sdpCompress';
+import { compressSDPWithStats, decompressSDP, isCgnatIpv4, isPrivateIpv4 } from './sdpCompress';
 import {
   MqttRelayLink,
   deriveRelayCredentials,
@@ -27,6 +27,8 @@ const HOST_RELAY_FALLBACK_DELAY_MS = 3500;
 const GUEST_RELAY_STANDBY_DELAY_MS = 2000;
 const HOST_RELAY_PROBE_INTERVAL_MS = 1200;
 
+export type LocalNetworkPermState = 'granted' | 'prompt' | 'denied' | 'unsupported';
+
 export interface HandshakeDiagnostics {
   localIps: string[];
   remoteIps: string[];
@@ -39,6 +41,7 @@ export interface HandshakeDiagnostics {
   responsesReceived: number;
   requestsReceived: number;
   stateLog: string[];
+  localNetworkPerm?: LocalNetworkPermState;
 }
 
 export interface PeerSnapshot {
@@ -94,6 +97,72 @@ function makeId(prefix: string): string {
   return `${prefix}-${rand}`;
 }
 
+/**
+ * Safely queries Chrome 142+'s granular 'local-network' permission.
+ * Never queries the deprecated 'local-network-access' alias, which can crash older renderers.
+ */
+async function queryLocalNetworkPermission(): Promise<LocalNetworkPermState> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return 'unsupported';
+  }
+  try {
+    const status = await navigator.permissions.query({
+      name: 'local-network' as PermissionName,
+    });
+    return status.state;
+  } catch {
+    return 'unsupported';
+  }
+}
+
+function subnetPrefix24(ip: string): string | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  return `${parts[0]}.${parts[1]}.${parts[2]}`;
+}
+
+function buildOfflineFailureHint(diag: HandshakeDiagnostics | null, relayFailed: boolean): string {
+  if (!diag) {
+    return 'Direct offline P2P failed. Put both playing phones in Airplane Mode + Wi-Fi ON on the same hotspot/router, or enable internet for automatic Encrypted Relay.';
+  }
+
+  if (diag.localNetworkPerm === 'denied') {
+    return 'Chrome blocked Local Network access for this site. Tap the lock/tune icon in Chrome’s address bar → Permissions → Local network → Allow, then reload.';
+  }
+
+  const localLan = diag.localIps.filter(isPrivateIpv4);
+  const remoteLan = diag.remoteIps.filter(isPrivateIpv4);
+  const hasCgnat =
+    diag.localIps.some(isCgnatIpv4) || diag.remoteIps.some(isCgnatIpv4);
+
+  if (localLan.length === 0) {
+    return hasCgnat
+      ? 'This phone only exposed a cellular IP (100.x.x.x) and no Wi-Fi LAN IP. Turn ON Airplane Mode then turn Wi-Fi back ON so Android routes over the hotspot.'
+      : 'No local Wi-Fi IP detected on this phone (0 LAN candidates). Connect to the hotspot/Wi-Fi (Android Chrome cannot host WebRTC on its own offline hotspot) and allow Camera permission.';
+  }
+
+  if (remoteLan.length === 0) {
+    return 'The other phone did not include a Wi-Fi LAN IP in its QR code. Turn ON Airplane Mode + Wi-Fi ON on that phone and allow Camera permission, then retry.';
+  }
+
+  const localSubnets = new Set(localLan.map(subnetPrefix24).filter(Boolean));
+  const sharedSubnet = remoteLan.map(subnetPrefix24).find((s) => s && localSubnets.has(s));
+
+  if (!sharedSubnet) {
+    return `Phones are on different subnets (${localLan[0]} vs ${remoteLan[0]}). Connect both playing phones to the exact same Wi-Fi/hotspot and turn OFF Mobile Data (Airplane Mode + Wi-Fi ON).`;
+  }
+
+  if (diag.requestsSent > 0 && diag.responsesReceived === 0 && diag.requestsReceived === 0) {
+    if (hasCgnat) {
+      return `Both phones are on ${sharedSubnet}.x but received 0 UDP replies while Mobile Data (100.x) is still active. Turn ON Airplane Mode, then turn Wi-Fi back ON on BOTH playing phones (and tap "Stay connected without internet" if prompted).`;
+    }
+    const relayNote = relayFailed ? ' (Offline — internet relay unreachable.)' : '';
+    return `Both phones sent UDP packets on ${sharedSubnet}.x and received 0/0 replies.${relayNote} Fix checklist: (1) Enable Airplane Mode + Wi-Fi ON on BOTH playing phones so Android uses the offline hotspot, (2) Android Settings → Apps → Chrome → Permissions → Nearby devices → Allow, or (3) this hotspot phone enforces AP Client Isolation between connected devices — try a different phone/router as the hotspot.`;
+  }
+
+  return 'Direct P2P handshake timed out. Put both playing phones in Airplane Mode + Wi-Fi ON on the same hotspot, tap Retry with Fresh QR, and scan both codes promptly.';
+}
+
 async function collectDiagnostics(
   pc: RTCPeerConnection,
   localIps: string[],
@@ -127,6 +196,7 @@ async function collectDiagnostics(
   }
 
   const dtlsState = pc.sctp?.transport?.state ?? 'none';
+  const localNetworkPerm = prev?.localNetworkPerm ?? (await queryLocalNetworkPermission());
 
   return {
     localIps,
@@ -141,6 +211,7 @@ async function collectDiagnostics(
     responsesReceived: Math.max(responsesReceived, prev?.responsesReceived ?? 0),
     requestsReceived: Math.max(requestsReceived, prev?.requestsReceived ?? 0),
     stateLog: stateLog.slice(-8),
+    localNetworkPerm,
   };
 }
 
@@ -838,7 +909,7 @@ export class PeerManager {
       this.emitSnapshot();
     };
 
-    const handleGuestWebRtcFailed = (reason: string) => {
+    const handleGuestWebRtcFailed = () => {
       if (this.hostTransport === 'relay' || this.guestConnected) return;
       this.stopGuestPoll();
       const canRelay =
@@ -848,14 +919,25 @@ export class PeerManager {
         !this.hostRelayFailed;
       if (canRelay) {
         this.activateGuestRelayStandby();
-        this.connectionStatus = 'Direct LAN blocked — Encrypted Relay standing by for Host...';
+        this.connectionStatus = 'Direct LAN timed out — checking Encrypted Relay...';
         void refreshGuestDiag();
         return;
       }
-      this.handshakeFailed = true;
-      this.handshakeHint = reason;
-      this.connectionStatus = 'Connection failed — tap Scan New Host QR';
-      void refreshGuestDiag();
+      void collectDiagnostics(
+        pc,
+        this.guestLocalIps,
+        this.guestRemoteIps,
+        this.guestCandidatesAdded,
+        this.guestStateLog,
+        this.diagnostics,
+      ).then((diag) => {
+        if (this.hostTransport === 'relay' || this.guestConnected) return;
+        this.diagnostics = diag;
+        this.handshakeFailed = true;
+        this.handshakeHint = buildOfflineFailureHint(diag, this.hostRelayFailed);
+        this.connectionStatus = 'Connection failed — tap Scan New Host QR';
+        this.emitSnapshot();
+      });
     };
 
     pc.oniceconnectionstatechange = () => {
@@ -866,9 +948,7 @@ export class PeerManager {
         this.connectionStatus = 'P2P Connected — opening game channel...';
         void refreshGuestDiag();
       } else if (ice === 'failed') {
-        handleGuestWebRtcFailed(
-          'Could not reach Host over this network. Check the Diagnostics below to see DTLS/ICE state and packet counts.',
-        );
+        handleGuestWebRtcFailed();
       } else {
         void refreshGuestDiag();
       }
@@ -882,9 +962,7 @@ export class PeerManager {
         this.connectionStatus = 'P2P Connected (Direct)';
         void refreshGuestDiag();
       } else if (conn === 'failed') {
-        handleGuestWebRtcFailed(
-          'Direct P2P handshake failed. Check Diagnostics below for DTLS/ICE state and packet counts.',
-        );
+        handleGuestWebRtcFailed();
       } else if (conn === 'disconnected') {
         this.connectionStatus = 'Connection interrupted — waiting to recover...';
         void refreshGuestDiag();
@@ -1010,8 +1088,7 @@ export class PeerManager {
           (this.hostPc.iceConnectionState === 'failed' || this.hostPc.connectionState === 'failed')
         ) {
           this.handshakeFailed = true;
-          this.handshakeHint =
-            'Direct P2P was blocked by this network and the encrypted online relay was unreachable.';
+          this.handshakeHint = buildOfflineFailureHint(this.diagnostics, true);
           this.connectionStatus = 'Connection failed — tap Scan New Host QR';
         }
         this.emitSnapshot();
@@ -1158,15 +1235,14 @@ export class PeerManager {
           this.diagnostics = { ...this.diagnostics, stateLog: conn.stateLog.slice(-8) };
         }
         this.stopConnRelayTimers(conn);
-        if (
-          !conn.connected &&
-          this.connectingPeerId === conn.peerId &&
-          (conn.pc.iceConnectionState === 'failed' || conn.pc.connectionState === 'failed')
-        ) {
-          this.handshakeFailed = true;
-          this.handshakeHint =
-            'Direct P2P was blocked by AP Isolation and the encrypted online relay was unreachable.';
-          this.connectionStatus = `Could not connect to ${conn.name}`;
+        if (!conn.connected && this.connectingPeerId === conn.peerId) {
+          if (conn.pc.iceConnectionState === 'failed' || conn.pc.connectionState === 'failed') {
+            this.handshakeFailed = true;
+            this.handshakeHint = buildOfflineFailureHint(this.diagnostics, true);
+            this.connectionStatus = `Could not connect to ${conn.name}`;
+          } else {
+            this.connectionStatus = `Offline — continuing direct LAN handshake with ${conn.name}...`;
+          }
         }
         this.emitSnapshot();
       },
@@ -1242,11 +1318,23 @@ export class PeerManager {
             void refreshHostDiag();
             return;
           }
-          this.handshakeFailed = true;
-          this.handshakeHint =
-            'Direct P2P connection failed. Check Diagnostics below — if Sent > 0 and Recv = 0/0 on the same subnet, your Wi-Fi router or hotspot has AP/Client Isolation enabled.';
-          this.connectionStatus = `Could not connect to ${conn.name}`;
-          void refreshHostDiag();
+          void collectDiagnostics(
+            conn.pc,
+            conn.localIps,
+            conn.remoteIps,
+            conn.candidatesAdded,
+            conn.stateLog,
+            this.diagnostics,
+          ).then((diag) => {
+            if (conn.connected || conn.transport === 'relay' || this.connectingPeerId !== conn.peerId) {
+              return;
+            }
+            this.diagnostics = diag;
+            this.handshakeFailed = true;
+            this.handshakeHint = buildOfflineFailureHint(diag, conn.relayFailed);
+            this.connectionStatus = `Could not connect to ${conn.name}`;
+            this.emitSnapshot();
+          });
         }
         return;
       }
