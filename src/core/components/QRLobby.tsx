@@ -1,4 +1,4 @@
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   ArrowLeft,
   Camera,
@@ -13,6 +13,7 @@ import {
   Radio,
   ScanLine,
   Sparkles,
+  SwitchCamera,
   UserPlus,
   Users,
   WifiOff,
@@ -41,6 +42,42 @@ interface QrScannerViewProps {
   onCancel?: () => void;
 }
 
+interface RearCameraOption {
+  id: string;
+  label: string;
+}
+
+function scoreRearCamera(label: string): number {
+  const lower = label.toLowerCase();
+  let score = 50;
+  if (/(back|rear|environment)/.test(lower)) score += 40;
+  if (/(front|user|selfie)/.test(lower)) score -= 100;
+  // Samsung/Android multi-lens devices often expose camera2 0 (main AF) alongside 2/3 (ultrawide/macro)
+  if (/camera2\s*0\b|back\s*0\b|\bmain\b/.test(lower)) score += 25;
+  if (/(wide|ultra|macro|tele|depth|bokeh|ir\b)/.test(lower)) score -= 35;
+  return score;
+}
+
+async function listRearCameras(): Promise<RearCameraOption[]> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+    return [];
+  }
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const videos = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+    const nonFront = videos.filter((d) => !/(front|user|selfie)/i.test(d.label));
+    const pool = nonFront.length > 0 ? nonFront : videos;
+    return pool
+      .map((d, idx) => ({
+        id: d.deviceId,
+        label: d.label || `Camera ${idx + 1}`,
+      }))
+      .sort((a, b) => scoreRearCamera(b.label) - scoreRearCamera(a.label));
+  } catch {
+    return [];
+  }
+}
+
 function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
   const reactId = useId();
   const containerId = `qr-reader-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -48,7 +85,12 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
   const [wrongCodeHint, setWrongCodeHint] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualText, setManualText] = useState('');
+  const [rearCameras, setRearCameras] = useState<RearCameraOption[]>([]);
+  const [activeCameraId, setActiveCameraId] = useState<string | null>(null);
+  const [overrideCameraId, setOverrideCameraId] = useState<string | null>(null);
   const detectedRef = useRef(false);
+  const autoSwitchedLensRef = useRef(false);
+  const previousStopRef = useRef<Promise<void>>(Promise.resolve());
 
   const handleCandidate = useCallback(
     (decodedText: string) => {
@@ -77,16 +119,50 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
   useEffect(() => {
     let active = true;
     let started = false;
-    const scanner = new Html5Qrcode(containerId, { verbose: false });
+    const scanner = new Html5Qrcode(containerId, {
+      verbose: false,
+      formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+      useBarCodeDetectorIfSupported: true,
+      experimentalFeatures: { useBarCodeDetectorIfSupported: true },
+    });
 
     const startScanner = async () => {
       try {
+        // Wait for any previous lens to finish releasing the Android camera hardware first
+        await previousStopRef.current;
+        if (!active) return;
+
+        // If camera permission was already granted, pre-pick the primary main rear lens
+        let targetDeviceId = overrideCameraId;
+        if (!targetDeviceId) {
+          const preListed = await listRearCameras();
+          if (active && preListed.length > 0 && preListed.some((c) => !c.label.startsWith('Camera '))) {
+            setRearCameras(preListed);
+            targetDeviceId = preListed[0].id;
+          }
+        }
+
+        const cameraArg: string | MediaTrackConstraints = targetDeviceId ?? {
+          facingMode: 'environment',
+        };
+        const videoConstraints: MediaTrackConstraints = targetDeviceId
+          ? {
+              deviceId: { exact: targetDeviceId },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            }
+          : {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            };
+
         await scanner.start(
-          { facingMode: 'environment' },
+          cameraArg,
           {
-            fps: 12,
-            qrbox: { width: 220, height: 220 },
-            aspectRatio: 1,
+            fps: 15,
+            disableFlip: true,
+            videoConstraints,
           },
           (text) => {
             if (active) handleCandidate(text);
@@ -107,6 +183,41 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
           } catch {
             // ignore
           }
+          return;
+        }
+
+        // Request continuous autofocus where supported (helps Samsung/Android cameras lock onto screens)
+        try {
+          const caps = scanner.getRunningTrackCapabilities() as MediaTrackCapabilities & {
+            focusMode?: string[];
+          };
+          if (Array.isArray(caps?.focusMode) && caps.focusMode.includes('continuous')) {
+            await scanner.applyVideoConstraints({
+              advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            });
+          }
+        } catch {
+          // Focus mode constraint optional
+        }
+
+        // Enumerate rear cameras now that permission is active so multi-lens phones can switch lenses
+        const cams = await listRearCameras();
+        if (active && cams.length > 0) {
+          setRearCameras(cams);
+          const runningId = scanner.getRunningTrackSettings()?.deviceId ?? targetDeviceId ?? cams[0].id;
+          setActiveCameraId(runningId);
+          // If Android picked a secondary lens (e.g. ultrawide/macro) on initial start, auto-switch once to main lens
+          if (
+            !overrideCameraId &&
+            !autoSwitchedLensRef.current &&
+            cams.length > 1 &&
+            runningId !== cams[0].id &&
+            scoreRearCamera(cams[0].label) >
+              scoreRearCamera(cams.find((c) => c.id === runningId)?.label ?? '')
+          ) {
+            autoSwitchedLensRef.current = true;
+            setOverrideCameraId(cams[0].id);
+          }
         }
       } catch (err) {
         if (!active) return;
@@ -122,22 +233,31 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
     return () => {
       active = false;
       if (!started) return;
-      try {
-        void scanner
-          .stop()
-          .catch(() => {})
-          .finally(() => {
-            try {
-              scanner.clear();
-            } catch {
-              // ignore DOM clear if unmounted
-            }
-          });
-      } catch {
-        // ignore synchronous stop error if scanner never started
-      }
+      previousStopRef.current = (async () => {
+        try {
+          await scanner.stop();
+        } catch {
+          // ignore stop error
+        }
+        try {
+          scanner.clear();
+        } catch {
+          // ignore DOM clear if unmounted
+        }
+      })();
     };
-  }, [containerId, handleCandidate]);
+  }, [containerId, handleCandidate, overrideCameraId]);
+
+  const handleCycleLens = () => {
+    if (rearCameras.length < 2) return;
+    const currentIdx = rearCameras.findIndex((c) => c.id === activeCameraId);
+    const nextIdx = (currentIdx + 1) % rearCameras.length;
+    setCameraError(null);
+    setActiveCameraId(rearCameras[nextIdx].id);
+    setOverrideCameraId(rearCameras[nextIdx].id);
+  };
+
+  const activeLensIdx = rearCameras.findIndex((c) => c.id === activeCameraId);
 
   const submitManual = () => {
     if (!manualText.trim()) return;
@@ -149,10 +269,23 @@ function QrScannerView({ expected, onDetected, onCancel }: QrScannerViewProps) {
       <div className="relative overflow-hidden rounded-2xl bg-slate-950 border border-slate-700/60">
         {!cameraError ? (
           <div className="relative">
-            <div id={containerId} className="w-full min-h-[260px] [&_video]:object-cover" />
+            <div
+              id={containerId}
+              className="w-full min-h-[260px] [&_video]:w-full [&_video]:max-h-[340px] [&_video]:object-cover"
+            />
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-              <div className="h-52 w-52 rounded-2xl border-2 border-amber-400/80 shadow-[0_0_0_9999px_rgba(13,17,23,0.45)]" />
+              <div className="h-52 w-52 rounded-2xl border-2 border-amber-400/80 shadow-[0_0_0_9999px_rgba(13,17,23,0.35)]" />
             </div>
+            {rearCameras.length > 1 && (
+              <button
+                type="button"
+                onClick={handleCycleLens}
+                className="tactile-btn absolute top-2.5 right-2.5 inline-flex items-center gap-1.5 rounded-full bg-slate-950/85 border border-slate-600/60 px-3 py-1.5 text-[11px] font-semibold text-amber-300 backdrop-blur hover:bg-slate-900"
+              >
+                <SwitchCamera className="h-3.5 w-3.5" />
+                Switch Lens ({(activeLensIdx >= 0 ? activeLensIdx : 0) + 1}/{rearCameras.length})
+              </button>
+            )}
             <div className="absolute bottom-3 inset-x-3 flex items-center justify-center">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-950/85 px-3 py-1 text-xs font-medium text-slate-200 backdrop-blur">
                 <ScanLine className="h-3.5 w-3.5 text-amber-400" />
@@ -616,14 +749,15 @@ export function QRLobby({
                   </h2>
                 </div>
 
-                <div className="mx-auto flex w-fit flex-col items-center rounded-2xl bg-white p-4 shadow-xl">
+                <div className="mx-auto flex w-fit max-w-full flex-col items-center rounded-2xl bg-white p-5 shadow-xl">
                   <QRCodeSVG
                     value={offerCode}
-                    size={224}
+                    size={268}
                     level="L"
                     bgColor="#ffffff"
-                    fgColor="#0d1117"
+                    fgColor="#000000"
                     includeMargin={false}
+                    className="h-auto w-full max-w-[268px]"
                   />
                 </div>
 
@@ -880,14 +1014,15 @@ export function QRLobby({
                   </p>
                 </div>
 
-                <div className="mx-auto flex w-fit flex-col items-center rounded-2xl bg-white p-4 shadow-xl">
+                <div className="mx-auto flex w-fit max-w-full flex-col items-center rounded-2xl bg-white p-5 shadow-xl">
                   <QRCodeSVG
                     value={answerCode}
-                    size={224}
+                    size={268}
                     level="L"
                     bgColor="#ffffff"
-                    fgColor="#0d1117"
+                    fgColor="#000000"
                     includeMargin={false}
+                    className="h-auto w-full max-w-[268px]"
                   />
                 </div>
 

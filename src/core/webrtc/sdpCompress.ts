@@ -2,8 +2,74 @@ import LZString from 'lz-string';
 
 export const OFFER_PREFIX = 'GP2O:';
 export const ANSWER_PREFIX = 'GP2A:';
+export const OFFER_PREFIX_V2 = 'GP2O2:';
+export const ANSWER_PREFIX_V2 = 'GP2A2:';
 
 export type SignalKind = 'offer' | 'answer';
+
+// 44-character subset of ISO/IEC 18004 QR Alphanumeric mode (omits space so copy/paste/trim never breaks it).
+// 44^2 = 1936 > 255 and 44^3 = 85184 > 65535, giving 3 chars per 2 bytes in QR Alphanumeric mode (5.5 bits/char).
+const QR_ALPHA = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ$%*+-./:';
+const QR_ALPHA_BASE = QR_ALPHA.length; // 44
+const QR_ALPHA_LOOKUP: Record<string, number> = Object.fromEntries(
+  Array.from(QR_ALPHA).map((ch, idx) => [ch, idx]),
+);
+
+function encodeBase44(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 2) {
+    if (i + 1 < bytes.length) {
+      const x = (bytes[i] << 8) | bytes[i + 1];
+      const c = x % QR_ALPHA_BASE;
+      const rem = Math.floor(x / QR_ALPHA_BASE);
+      const d = rem % QR_ALPHA_BASE;
+      const e = Math.floor(rem / QR_ALPHA_BASE);
+      out += QR_ALPHA[c] + QR_ALPHA[d] + QR_ALPHA[e];
+    } else {
+      const x = bytes[i];
+      const c = x % QR_ALPHA_BASE;
+      const d = Math.floor(x / QR_ALPHA_BASE);
+      out += QR_ALPHA[c] + QR_ALPHA[d];
+    }
+  }
+  return out;
+}
+
+function decodeBase44(str: string): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+  while (i < str.length) {
+    const remaining = str.length - i;
+    if (remaining === 1) {
+      throw new Error('Corrupted or truncated QR payload. Please scan again.');
+    }
+    const c = QR_ALPHA_LOOKUP[str[i]];
+    const d = QR_ALPHA_LOOKUP[str[i + 1]];
+    if (c === undefined || d === undefined) {
+      throw new Error('Corrupted QR payload characters. Please scan again.');
+    }
+    if (remaining >= 3) {
+      const e = QR_ALPHA_LOOKUP[str[i + 2]];
+      if (e === undefined) {
+        throw new Error('Corrupted QR payload characters. Please scan again.');
+      }
+      const x = c + d * QR_ALPHA_BASE + e * QR_ALPHA_BASE * QR_ALPHA_BASE;
+      if (x > 0xffff) {
+        throw new Error('Invalid QR payload value. Please scan again.');
+      }
+      out.push((x >> 8) & 0xff, x & 0xff);
+      i += 3;
+    } else {
+      const x = c + d * QR_ALPHA_BASE;
+      if (x > 0xff) {
+        throw new Error('Invalid QR payload value. Please scan again.');
+      }
+      out.push(x);
+      i += 2;
+    }
+  }
+  return new Uint8Array(out);
+}
 
 interface CompactCandidate {
   /** Foundation */
@@ -41,7 +107,7 @@ interface CompactSignalPayload {
   sp: number;
   /** Max message size (optional) */
   ms?: number;
-  /** Kept ICE candidates (local LAN host first, plus optional srflx backup) */
+  /** Kept ICE candidates (local LAN host first, plus optional srflx/relay backup) */
   c: CompactCandidate[];
 }
 
@@ -71,6 +137,18 @@ const CHAR_TO_SETUP: Record<'x' | 'a' | 'p', string> = {
   p: 'passive',
 };
 
+const SETUP_TO_CODE: Record<'x' | 'a' | 'p', number> = {
+  x: 0,
+  a: 1,
+  p: 2,
+};
+
+const CODE_TO_SETUP: Record<number, 'x' | 'a' | 'p'> = {
+  0: 'x',
+  1: 'a',
+  2: 'p',
+};
+
 const CAND_TYPE_TO_CHAR: Record<string, string> = {
   host: 'h',
   srflx: 's',
@@ -85,12 +163,48 @@ const CHAR_TO_CAND_TYPE: Record<string, string> = {
   x: 'prflx',
 };
 
+const CAND_CHAR_TO_CODE: Record<string, number> = {
+  h: 0,
+  s: 1,
+  r: 2,
+  x: 3,
+};
+
+const CAND_CODE_TO_CHAR: Record<number, string> = {
+  0: 'h',
+  1: 's',
+  2: 'r',
+  3: 'x',
+};
+
 function isPrivateIpv4(ip: string): boolean {
   return /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip);
 }
 
 function isIpv4(ip: string): boolean {
-  return /^\d+\.\d+\.\d+\.\d+$/.test(ip);
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return false;
+  return ip.split('.').every((part) => {
+    const n = Number(part);
+    return n >= 0 && n <= 255;
+  });
+}
+
+function parseIpv4Bytes(ip: string): [number, number, number, number] {
+  const parts = ip.split('.').map(Number);
+  return [parts[0], parts[1], parts[2], parts[3]];
+}
+
+function defaultPriorityForCandidate(typChar: string, protoChar: string, idx: number): number {
+  const base =
+    typChar === 'h'
+      ? 2122260223
+      : typChar === 'x'
+        ? 1853824767
+        : typChar === 's'
+          ? 1686052607
+          : 41885439;
+  const protoPenalty = protoChar === 't' ? 500000 : 0;
+  return Math.max(1, base - protoPenalty - idx * 256);
 }
 
 /**
@@ -183,34 +297,36 @@ function filterCandidates(candidates: CompactCandidate[]): CompactCandidate[] {
     }
   }
 
-  // 1. Always prioritize local UDP host candidates (100% offline LAN / open Wi-Fi)
-  const udpHost = unique
+  // 1. Prioritize local UDP host candidates (100% offline LAN / open Wi-Fi).
+  // When IPv4 LAN candidates exist, prefer up to 2 IPv4 hosts (4 bytes each!) and skip long IPv6/mDNS strings.
+  const allUdpHost = unique
     .filter((c) => c.t === 'h' && c.r === 'u')
-    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
-    .slice(0, 3);
+    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+  const ipv4UdpHost = allUdpHost.filter((c) => isIpv4(c.i));
+  const udpHost = ipv4UdpHost.length > 0 ? ipv4UdpHost.slice(0, 2) : allUdpHost.slice(0, 2);
 
-  // 2. Keep 1 srflx candidate for direct NAT traversal
+  // 2. Keep 1 srflx candidate (prefer IPv4) for direct NAT traversal
   const udpSrflx = unique
     .filter((c) => c.t === 's' && c.r === 'u')
-    .sort((a, b) => b.p - a.p)
+    .sort((a, b) => (isIpv4(b.i) ? 1 : 0) - (isIpv4(a.i) ? 1 : 0) || b.p - a.p)
     .slice(0, 1);
 
-  // 3. Keep up to 2 TURN relay candidates (lowest priority — only used if LAN & NAT are blocked by AP isolation!)
+  // 3. Keep up to 2 TURN relay candidates (prefer IPv4 so each relay adds only 7 bytes!)
   const relay = unique
     .filter((c) => c.t === 'r')
-    .sort((a, b) => b.p - a.p)
+    .sort((a, b) => (isIpv4(b.i) ? 1 : 0) - (isIpv4(a.i) ? 1 : 0) || b.p - a.p)
     .slice(0, 2);
 
   if (udpHost.length > 0 || udpSrflx.length > 0 || relay.length > 0) {
     return [...udpHost, ...udpSrflx, ...relay];
   }
 
-  const anyHost = unique.filter((c) => c.t === 'h').slice(0, 4);
+  const anyHost = unique.filter((c) => c.t === 'h').slice(0, 3);
   if (anyHost.length > 0) {
     return anyHost;
   }
 
-  return unique.slice(0, 4);
+  return unique.slice(0, 3);
 }
 
 function formatFingerprint(compactHex: string): string {
@@ -220,6 +336,173 @@ function formatFingerprint(compactHex: string): string {
     pairs.push(clean.slice(i, i + 2));
   }
   return pairs.join(':');
+}
+
+function packBinaryPayload(payload: CompactSignalPayload): Uint8Array {
+  const enc = new TextEncoder();
+  const bytes: number[] = [];
+
+  const pushStr = (s: string) => {
+    const b = enc.encode(s);
+    bytes.push(Math.min(255, b.length));
+    for (let i = 0; i < Math.min(255, b.length); i++) {
+      bytes.push(b[i]);
+    }
+  };
+
+  const cleanFp = payload.f.toUpperCase().replace(/[^0-9A-F]/g, '');
+  const isSha256Raw = cleanFp.length === 64;
+  const hasCustomPort = payload.sp !== 5000;
+  const hasCustomMid = payload.m !== '0';
+  const hasMs = typeof payload.ms === 'number' && payload.ms > 0;
+
+  let flags = SETUP_TO_CODE[payload.s] & 0x03;
+  if (hasCustomPort) flags |= 0x04;
+  if (hasCustomMid) flags |= 0x08;
+  if (hasMs) flags |= 0x10;
+  if (isSha256Raw) flags |= 0x20;
+  bytes.push(flags);
+
+  pushStr(payload.n);
+  pushStr(payload.u);
+  pushStr(payload.p);
+
+  if (isSha256Raw) {
+    for (let i = 0; i < 64; i += 2) {
+      bytes.push(parseInt(cleanFp.slice(i, i + 2), 16));
+    }
+  } else {
+    pushStr(cleanFp);
+  }
+
+  if (hasCustomPort) {
+    bytes.push((payload.sp >> 8) & 0xff, payload.sp & 0xff);
+  }
+  if (hasCustomMid) {
+    pushStr(payload.m);
+  }
+  if (hasMs && payload.ms !== undefined) {
+    bytes.push(
+      (payload.ms >>> 24) & 0xff,
+      (payload.ms >>> 16) & 0xff,
+      (payload.ms >>> 8) & 0xff,
+      payload.ms & 0xff,
+    );
+  }
+
+  const cands = payload.c.slice(0, 15);
+  bytes.push(cands.length);
+  for (const cand of cands) {
+    const tCode = (CAND_CHAR_TO_CODE[cand.t] ?? 0) & 0x03;
+    const protoBit = cand.r === 't' ? 0x04 : 0x00;
+    const ipv4 = isIpv4(cand.i);
+    const addrBit = ipv4 ? 0x00 : 0x08;
+    bytes.push(tCode | protoBit | addrBit);
+    if (ipv4) {
+      const [a, b, c, d] = parseIpv4Bytes(cand.i);
+      bytes.push(a, b, c, d);
+    } else {
+      pushStr(cand.i);
+    }
+    bytes.push((cand.o >> 8) & 0xff, cand.o & 0xff);
+  }
+
+  return new Uint8Array(bytes);
+}
+
+function unpackBinaryPayload(bytes: Uint8Array, kind: SignalKind): CompactSignalPayload {
+  const dec = new TextDecoder();
+  let offset = 0;
+
+  const readByte = (): number => {
+    if (offset >= bytes.length) {
+      throw new Error('Truncated GamesP2 QR payload. Please scan again.');
+    }
+    return bytes[offset++];
+  };
+
+  const readStr = (): string => {
+    const len = readByte();
+    if (offset + len > bytes.length) {
+      throw new Error('Truncated GamesP2 QR payload. Please scan again.');
+    }
+    const s = dec.decode(bytes.subarray(offset, offset + len));
+    offset += len;
+    return s;
+  };
+
+  const flags = readByte();
+  const setup = CODE_TO_SETUP[flags & 0x03] ?? (kind === 'offer' ? 'x' : 'a');
+  const hasCustomPort = (flags & 0x04) !== 0;
+  const hasCustomMid = (flags & 0x08) !== 0;
+  const hasMs = (flags & 0x10) !== 0;
+  const isSha256Raw = (flags & 0x20) !== 0;
+
+  const n = readStr();
+  const u = readStr();
+  const p = readStr();
+
+  let f = '';
+  if (isSha256Raw) {
+    if (offset + 32 > bytes.length) {
+      throw new Error('Truncated fingerprint in QR payload.');
+    }
+    const hex: string[] = [];
+    for (let i = 0; i < 32; i++) {
+      hex.push(bytes[offset++].toString(16).toUpperCase().padStart(2, '0'));
+    }
+    f = hex.join('');
+  } else {
+    f = readStr();
+  }
+
+  const sp = hasCustomPort ? (readByte() << 8) | readByte() : 5000;
+  const m = hasCustomMid ? readStr() : '0';
+  let ms: number | undefined;
+  if (hasMs) {
+    ms =
+      (((readByte() << 24) | (readByte() << 16) | (readByte() << 8) | readByte()) >>> 0) ||
+      undefined;
+  }
+
+  const candCount = readByte();
+  const c: CompactCandidate[] = [];
+  for (let idx = 0; idx < candCount; idx++) {
+    const meta = readByte();
+    const tChar = CAND_CODE_TO_CHAR[meta & 0x03] ?? 'h';
+    const rChar = (meta & 0x04) !== 0 ? 't' : 'u';
+    const isStringAddr = (meta & 0x08) !== 0;
+
+    let ip: string;
+    if (!isStringAddr) {
+      ip = `${readByte()}.${readByte()}.${readByte()}.${readByte()}`;
+    } else {
+      ip = readStr();
+    }
+    const port = (readByte() << 8) | readByte();
+    c.push({
+      f: String(idx + 1),
+      p: defaultPriorityForCandidate(tChar, rChar, idx),
+      i: ip,
+      o: port,
+      t: tChar,
+      r: rChar,
+    });
+  }
+
+  return {
+    v: 1,
+    k: kind === 'offer' ? 'o' : 'a',
+    n,
+    u,
+    p,
+    f,
+    s: setup,
+    m,
+    sp,
+    ...(ms ? { ms } : {}),
+    c,
+  };
 }
 
 export interface CompressSDPResult {
@@ -233,7 +516,8 @@ export interface CompressSDPResult {
 
 /**
  * Strip unused audio/video SDP lines, retain prioritized local host ICE candidates
- * (plus optional srflx fallback), and compress with LZString for low-density QR codes.
+ * (plus optional srflx/relay fallback), and binary-pack into QR Alphanumeric Base44
+ * so QR codes stay ultra-low-density (Version 5-6) and scan fast on every phone camera.
  */
 export function compressSDPWithStats(
   desc: RTCSessionDescriptionInit,
@@ -305,11 +589,12 @@ export function compressSDPWithStats(
     c: keptCandidates,
   };
 
-  const compressed = LZString.compressToEncodedURIComponent(JSON.stringify(payload));
-  const prefix = desc.type === 'offer' ? OFFER_PREFIX : ANSWER_PREFIX;
+  const packed = packBinaryPayload(payload);
+  const encodedBody = encodeBase44(packed);
+  const prefix = desc.type === 'offer' ? OFFER_PREFIX_V2 : ANSWER_PREFIX_V2;
 
   return {
-    code: `${prefix}${compressed}`,
+    code: `${prefix}${encodedBody}`,
     candidateCount: keptCandidates.length,
     hasLanIpv4,
     hasMdnsOnly,
@@ -325,29 +610,8 @@ export function compressSDP(
   return compressSDPWithStats(desc, senderName).code;
 }
 
-/**
- * Decompress a GamesP2 QR code string back into an RFC-compliant WebRTC
- * RTCSessionDescriptionInit ready for RTCPeerConnection.setRemoteDescription().
- */
-export function decompressSDP(encoded: string): DecodedSignal {
-  const trimmed = encoded.trim();
-  let prefix: string;
-  if (trimmed.startsWith(OFFER_PREFIX)) {
-    prefix = OFFER_PREFIX;
-  } else if (trimmed.startsWith(ANSWER_PREFIX)) {
-    prefix = ANSWER_PREFIX;
-  } else {
-    throw new Error('Unrecognized QR code. Please scan a GamesP2 Offer or Answer QR.');
-  }
-
-  const body = trimmed.slice(prefix.length);
-  const rawJson = LZString.decompressFromEncodedURIComponent(body);
-  if (!rawJson) {
-    throw new Error('Corrupted or truncated QR payload. Please scan again.');
-  }
-
-  const parsed = JSON.parse(rawJson) as CompactSignalPayload;
-  if (parsed.v !== 1 || !parsed.u || !parsed.p || !parsed.f) {
+function buildDecodedSignal(parsed: CompactSignalPayload): DecodedSignal {
+  if (!parsed.u || !parsed.p || !parsed.f) {
     throw new Error('Invalid GamesP2 signal payload.');
   }
 
@@ -416,9 +680,47 @@ export function decompressSDP(encoded: string): DecodedSignal {
   };
 }
 
+/**
+ * Decompress a GamesP2 QR code string (v2 compact Base44 or legacy v1 LZString)
+ * back into an RFC-compliant WebRTC RTCSessionDescriptionInit.
+ */
+export function decompressSDP(encoded: string): DecodedSignal {
+  const trimmed = encoded.trim();
+
+  if (trimmed.startsWith(OFFER_PREFIX_V2) || trimmed.startsWith(ANSWER_PREFIX_V2)) {
+    const isOffer = trimmed.startsWith(OFFER_PREFIX_V2);
+    const body = trimmed.slice(isOffer ? OFFER_PREFIX_V2.length : ANSWER_PREFIX_V2.length);
+    const bytes = decodeBase44(body);
+    const parsed = unpackBinaryPayload(bytes, isOffer ? 'offer' : 'answer');
+    return buildDecodedSignal(parsed);
+  }
+
+  let prefix: string;
+  if (trimmed.startsWith(OFFER_PREFIX)) {
+    prefix = OFFER_PREFIX;
+  } else if (trimmed.startsWith(ANSWER_PREFIX)) {
+    prefix = ANSWER_PREFIX;
+  } else {
+    throw new Error('Unrecognized QR code. Please scan a GamesP2 Offer or Answer QR.');
+  }
+
+  const body = trimmed.slice(prefix.length);
+  const rawJson = LZString.decompressFromEncodedURIComponent(body);
+  if (!rawJson) {
+    throw new Error('Corrupted or truncated QR payload. Please scan again.');
+  }
+
+  const parsed = JSON.parse(rawJson) as CompactSignalPayload;
+  if (parsed.v !== 1) {
+    throw new Error('Invalid GamesP2 signal payload.');
+  }
+
+  return buildDecodedSignal(parsed);
+}
+
 export function detectSignalKind(text: string): SignalKind | null {
   const trimmed = text.trim();
-  if (trimmed.startsWith(OFFER_PREFIX)) return 'offer';
-  if (trimmed.startsWith(ANSWER_PREFIX)) return 'answer';
+  if (trimmed.startsWith(OFFER_PREFIX_V2) || trimmed.startsWith(OFFER_PREFIX)) return 'offer';
+  if (trimmed.startsWith(ANSWER_PREFIX_V2) || trimmed.startsWith(ANSWER_PREFIX)) return 'answer';
   return null;
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ANSWER_PREFIX,
-  OFFER_PREFIX,
+  ANSWER_PREFIX_V2,
+  OFFER_PREFIX_V2,
   compressSDP,
   decompressSDP,
   detectSignalKind,
@@ -36,12 +36,13 @@ const SAMPLE_OFFER_SDP = [
 ].join('\r\n');
 
 describe('sdpCompress', () => {
-  it('strips audio/video sections, filters non-host candidates, and round-trips compactly', () => {
+  it('strips audio/video sections, packs into QR Alphanumeric Base44, and round-trips compactly', () => {
     const encoded = compressSDP({ type: 'offer', sdp: SAMPLE_OFFER_SDP }, 'Sam');
-    expect(encoded.startsWith(OFFER_PREFIX)).toBe(true);
+    expect(encoded.startsWith(OFFER_PREFIX_V2)).toBe(true);
     expect(detectSignalKind(encoded)).toBe('offer');
-    // Significantly smaller than raw SDP for crisp low-density QR codes
-    expect(encoded.length).toBeLessThan(350);
+    // Pure QR Alphanumeric mode charset with zero whitespace for ultra-low-density Version 5-6 QR
+    expect(/^[0-9A-Z$%*+\-./:]+$/.test(encoded)).toBe(true);
+    expect(encoded.length).toBeLessThan(190);
 
     const decoded = decompressSDP(encoded);
     expect(decoded.kind).toBe('offer');
@@ -53,6 +54,9 @@ describe('sdpCompress', () => {
     expect(decoded.sdp.sdp).toContain('m=application 9 UDP/DTLS/SCTP webrtc-datachannel');
     expect(decoded.sdp.sdp).toContain('a=ice-ufrag:AbCd');
     expect(decoded.sdp.sdp).toContain('a=ice-pwd:superSecretIcePassword123456');
+    expect(decoded.sdp.sdp).toContain(
+      'a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+    );
     expect(decoded.sdp.sdp).toContain('192.168.1.42 54321 typ host');
     expect(decoded.sdp.sdp).toContain('203.0.113.5 61234 typ srflx raddr 0.0.0.0 rport 0');
     expect(decoded.sdp.sdp).not.toContain('m=audio');
@@ -62,7 +66,7 @@ describe('sdpCompress', () => {
   it('distinguishes Answer payloads cleanly', () => {
     const answerSdp = SAMPLE_OFFER_SDP.replace('a=setup:actpass', 'a=setup:active');
     const encoded = compressSDP({ type: 'answer', sdp: answerSdp }, 'Maya');
-    expect(encoded.startsWith(ANSWER_PREFIX)).toBe(true);
+    expect(encoded.startsWith(ANSWER_PREFIX_V2)).toBe(true);
     expect(detectSignalKind(encoded)).toBe('answer');
 
     const decoded = decompressSDP(encoded);
@@ -74,6 +78,7 @@ describe('sdpCompress', () => {
   it('preserves TURN relay fallback candidates alongside prioritized LAN host candidates', () => {
     const withRelay = `${SAMPLE_OFFER_SDP}\r\na=candidate:444444 1 udp 16777215 198.51.100.10 51234 typ relay raddr 203.0.113.5 rport 61234 generation 0`;
     const encoded = compressSDP({ type: 'offer', sdp: withRelay }, 'Super');
+    expect(encoded.length).toBeLessThan(200);
     const decoded = decompressSDP(encoded);
     expect(decoded.hasLanIpv4).toBe(true);
     expect(decoded.hasRelay).toBe(true);
