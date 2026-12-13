@@ -56,6 +56,7 @@ export interface DecodedSignal {
   candidateCount: number;
   hasLanIpv4: boolean;
   hasMdnsOnly: boolean;
+  hasRelay: boolean;
 }
 
 const SETUP_TO_CHAR: Record<string, 'x' | 'a' | 'p'> = {
@@ -175,27 +176,33 @@ function filterCandidates(candidates: CompactCandidate[]): CompactCandidate[] {
   const seen = new Set<string>();
   const unique: CompactCandidate[] = [];
   for (const cand of candidates) {
-    const key = `${cand.r}:${cand.i}:${cand.o}`;
+    const key = `${cand.t}:${cand.r}:${cand.i}:${cand.o}`;
     if (!seen.has(key)) {
       seen.add(key);
       unique.push(cand);
     }
   }
 
-  // Always prioritize local UDP host candidates (100% offline LAN / hotspot)
+  // 1. Always prioritize local UDP host candidates (100% offline LAN / open Wi-Fi)
   const udpHost = unique
     .filter((c) => c.t === 'h' && c.r === 'u')
     .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
-    .slice(0, 4);
+    .slice(0, 3);
 
-  // Keep at most 1 srflx UDP candidate as a non-blocking backup for Wi-Fi routers with AP isolation
+  // 2. Keep 1 srflx candidate for direct NAT traversal
   const udpSrflx = unique
     .filter((c) => c.t === 's' && c.r === 'u')
     .sort((a, b) => b.p - a.p)
     .slice(0, 1);
 
-  if (udpHost.length > 0 || udpSrflx.length > 0) {
-    return [...udpHost, ...udpSrflx];
+  // 3. Keep up to 2 TURN relay candidates (lowest priority — only used if LAN & NAT are blocked by AP isolation!)
+  const relay = unique
+    .filter((c) => c.t === 'r')
+    .sort((a, b) => b.p - a.p)
+    .slice(0, 2);
+
+  if (udpHost.length > 0 || udpSrflx.length > 0 || relay.length > 0) {
+    return [...udpHost, ...udpSrflx, ...relay];
   }
 
   const anyHost = unique.filter((c) => c.t === 'h').slice(0, 4);
@@ -220,6 +227,7 @@ export interface CompressSDPResult {
   candidateCount: number;
   hasLanIpv4: boolean;
   hasMdnsOnly: boolean;
+  hasRelay: boolean;
   candidateIps: string[];
 }
 
@@ -278,9 +286,10 @@ export function compressSDPWithStats(
   }
 
   const keptCandidates = filterCandidates(parsedCandidates);
-  const hasLanIpv4 = keptCandidates.some((c) => isIpv4(c.i));
+  const hasLanIpv4 = keptCandidates.some((c) => c.t === 'h' && isIpv4(c.i));
   const hasMdnsOnly =
     keptCandidates.length > 0 && keptCandidates.every((c) => c.i.endsWith('.local'));
+  const hasRelay = keptCandidates.some((c) => c.t === 'r');
 
   const payload: CompactSignalPayload = {
     v: 1,
@@ -304,7 +313,8 @@ export function compressSDPWithStats(
     candidateCount: keptCandidates.length,
     hasLanIpv4,
     hasMdnsOnly,
-    candidateIps: keptCandidates.map((c) => c.i),
+    hasRelay,
+    candidateIps: keptCandidates.map((c) => (c.t === 'r' ? `${c.i}(relay)` : c.i)),
   };
 }
 
@@ -381,18 +391,20 @@ export function decompressSDP(encoded: string): DecodedSignal {
     sdpLines.push(`a=${line}`);
   }
 
-  const hasLanIpv4 = parsed.c.some((c) => isIpv4(c.i));
+  const hasLanIpv4 = parsed.c.some((c) => c.t === 'h' && isIpv4(c.i));
   const hasMdnsOnly = parsed.c.length > 0 && parsed.c.every((c) => c.i.endsWith('.local'));
+  const hasRelay = parsed.c.some((c) => c.t === 'r');
 
   return {
     kind,
     name: parsed.n || (kind === 'offer' ? 'Host' : 'Guest'),
     mid: parsed.m,
     candidateCount: parsed.c.length,
-    candidateIps: parsed.c.map((c) => c.i),
+    candidateIps: parsed.c.map((c) => (c.t === 'r' ? `${c.i}(relay)` : c.i)),
     candidateLines,
     hasLanIpv4,
     hasMdnsOnly,
+    hasRelay,
     sdp: {
       type: kind,
       sdp: `${sdpLines.join('\r\n')}\r\n`,

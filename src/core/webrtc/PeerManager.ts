@@ -15,8 +15,6 @@ import { compressSDPWithStats, decompressSDP } from './sdpCompress';
 
 export const MAX_PLAYERS = 4;
 const MAX_GUESTS = MAX_PLAYERS - 1;
-const ICE_GATHER_HARD_TIMEOUT_MS = 2800;
-const ICE_GATHER_SETTLE_AFTER_CANDIDATE_MS = 900;
 
 export interface HandshakeDiagnostics {
   localIps: string[];
@@ -158,29 +156,91 @@ async function warmUpLocalIpPermission(): Promise<void> {
   }
 }
 
+const ICE_GATHER_HARD_TIMEOUT_MS = 3800;
+const ICE_GATHER_SETTLE_ONLINE_MS = 2200;
+const ICE_GATHER_SETTLE_OFFLINE_MS = 850;
+const ICE_GATHER_SETTLE_AFTER_RELAY_MS = 350;
+
+// Metered Open Relay public static-auth TURN (https://www.metered.ca/tools/openrelay/)
+// Used ONLY as a lowest-priority fallback when online AND direct LAN is blocked by AP isolation.
+const OPEN_RELAY_HOST = 'staticauth.openrelay.metered.ca';
+const OPEN_RELAY_SECRET = 'openrelayprojectsecret';
+
+async function buildOpenRelayTurnServers(): Promise<RTCIceServer[]> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    return [];
+  }
+  try {
+    const expiry = Math.floor(Date.now() / 1000) + 3600;
+    const username = `${expiry}:gamesp2`;
+    const enc = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(OPEN_RELAY_SECRET),
+      { name: 'HMAC', hash: 'SHA-1' },
+      false,
+      ['sign'],
+    );
+    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(username));
+    const bytes = new Uint8Array(sig);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const credential = btoa(binary);
+
+    return [
+      {
+        urls: [
+          `turn:${OPEN_RELAY_HOST}:80`,
+          `turn:${OPEN_RELAY_HOST}:443`,
+          `turn:${OPEN_RELAY_HOST}:443?transport=tcp`,
+          `turns:${OPEN_RELAY_HOST}:443?transport=tcp`,
+        ],
+        username,
+        credential,
+      },
+    ];
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Builds RTCConfiguration that is 100% offline-safe:
+ * Builds RTCConfiguration that is 100% offline-safe AND AP-isolation resilient:
  * - When offline (`!navigator.onLine`), uses `iceServers: []` (zero external traffic).
- * - When online, includes a fast STUN server ONLY as a non-blocking backup alongside
- *   prioritized local LAN host candidates (helps on Wi-Fi routers with AP isolation).
+ * - When online, adds STUN + Open Relay TURN (ports 80/443 UDP & TCP/TLS) ONLY as
+ *   lowest-priority backup candidates behind direct LAN `host` candidates.
  */
-function createRtcConfig(): RTCConfiguration {
+async function createRtcConfig(): Promise<RTCConfiguration> {
   const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+  if (!isOnline) {
+    return { iceServers: [], iceCandidatePoolSize: 0 };
+  }
+  const turnServers = await buildOpenRelayTurnServers();
   return {
-    iceServers: isOnline ? [{ urls: 'stun:stun.l.google.com:19302' }] : [],
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun.relay.metered.ca:80' },
+      ...turnServers,
+    ],
     iceCandidatePoolSize: 0,
   };
 }
 
 /**
  * Waits for ICE gathering on an RTCPeerConnection.
- * Resolves on `complete`, shortly after host/srflx candidates settle, or at the hard
- * timeout so offline hotspot / airplane mode never stalls waiting on unreachable STUN.
+ * - Offline: settles ~850ms after local host candidate arrives.
+ * - Online: allows up to ~2.2s after host candidate (or finishes 350ms after a TURN
+ *   relay candidate arrives), capped at 3.8s so offline hotspots never stall.
  */
 function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
   if (pc.iceGatheringState === 'complete') {
     return Promise.resolve();
   }
+
+  const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+  const hostSettleMs = isOnline ? ICE_GATHER_SETTLE_ONLINE_MS : ICE_GATHER_SETTLE_OFFLINE_MS;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -208,8 +268,12 @@ function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
         finish();
         return;
       }
-      if (ev.candidate.candidate.includes('typ host') && !settleTimer) {
-        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_AFTER_CANDIDATE_MS);
+      const line = ev.candidate.candidate;
+      if (line.includes('typ relay')) {
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(finish, ICE_GATHER_SETTLE_AFTER_RELAY_MS);
+      } else if (line.includes('typ host') && !settleTimer) {
+        settleTimer = setTimeout(finish, hostSettleMs);
       }
     }
 
@@ -396,6 +460,7 @@ export class PeerManager {
     offerCode: string;
     hasLanIpv4: boolean;
     hasMdnsOnly: boolean;
+    hasRelay: boolean;
     candidateCount: number;
     candidateIps: string[];
   }> {
@@ -416,7 +481,7 @@ export class PeerManager {
     await warmUpLocalIpPermission();
 
     const peerId = makeId('guest');
-    const pc = new RTCPeerConnection(createRtcConfig());
+    const pc = new RTCPeerConnection(await createRtcConfig());
     const reliable = pc.createDataChannel('reliable', { ordered: true });
     const fast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
 
@@ -448,11 +513,13 @@ export class PeerManager {
     const hostName = this.players[0]?.name || 'Host';
     const compressed = compressSDPWithStats(pc.localDescription, hostName);
     conn.localIps = compressed.candidateIps;
-    this.connectionStatus = compressed.hasLanIpv4
-      ? `Offer QR ready (${compressed.candidateIps[0]})`
-      : compressed.candidateCount === 0
-        ? 'No local IP found (0 candidates)'
-        : 'Offer QR ready — let guest scan it';
+    this.connectionStatus = compressed.hasRelay
+      ? 'Offer QR ready (LAN + Relay fallback)'
+      : compressed.hasLanIpv4
+        ? `Offer QR ready (${compressed.candidateIps[0]})`
+        : compressed.candidateCount === 0
+          ? 'No local IP found (0 candidates)'
+          : 'Offer QR ready — let guest scan it';
     this.emitSnapshot();
 
     return {
@@ -460,6 +527,7 @@ export class PeerManager {
       offerCode: compressed.code,
       hasLanIpv4: compressed.hasLanIpv4,
       hasMdnsOnly: compressed.hasMdnsOnly,
+      hasRelay: compressed.hasRelay,
       candidateCount: compressed.candidateCount,
       candidateIps: compressed.candidateIps,
     };
@@ -660,7 +728,7 @@ export class PeerManager {
       },
     ];
 
-    const pc = new RTCPeerConnection(createRtcConfig());
+    const pc = new RTCPeerConnection(await createRtcConfig());
     this.hostPc = pc;
 
     const markReliableOpen = () => {

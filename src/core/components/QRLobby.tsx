@@ -249,6 +249,7 @@ export function QRLobby({
     candidateCount: number;
     hasLanIpv4: boolean;
     hasMdnsOnly: boolean;
+    hasRelay: boolean;
     firstIp: string | null;
   } | null>(null);
   const [lastJoinedName, setLastJoinedName] = useState<string | null>(null);
@@ -310,6 +311,7 @@ export function QRLobby({
         candidateCount: res.candidateCount,
         hasLanIpv4: res.hasLanIpv4,
         hasMdnsOnly: res.hasMdnsOnly,
+        hasRelay: res.hasRelay,
         firstIp: res.candidateIps[0] ?? null,
       });
       setHostStep('show-offer');
@@ -332,6 +334,7 @@ export function QRLobby({
           candidateCount: res.candidateCount,
           hasLanIpv4: res.hasLanIpv4,
           hasMdnsOnly: res.hasMdnsOnly,
+          hasRelay: res.hasRelay,
           firstIp: res.candidateIps[0] ?? null,
         });
         setHostStep('show-offer');
@@ -626,9 +629,13 @@ export function QRLobby({
 
                 <div className="flex items-center justify-between text-xs text-slate-400 px-1">
                   <span>
-                    {offerDiag?.hasLanIpv4 && offerDiag.firstIp
-                      ? `LAN IP: ${offerDiag.firstIp} (${offerCode.length}c)`
-                      : `Compressed SDP (${offerCode.length} chars)`}
+                    {offerDiag?.hasRelay && offerDiag.hasLanIpv4
+                      ? `LAN + Relay ready (${offerCode.length}c)`
+                      : offerDiag?.hasRelay
+                        ? `Relay ready (${offerCode.length}c)`
+                        : offerDiag?.hasLanIpv4 && offerDiag.firstIp
+                          ? `LAN IP: ${offerDiag.firstIp} (${offerCode.length}c)`
+                          : `Compressed SDP (${offerCode.length} chars)`}
                   </span>
                   <button
                     type="button"

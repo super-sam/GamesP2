@@ -70,4 +70,14 @@ describe('sdpCompress', () => {
     expect(decoded.name).toBe('Maya');
     expect(decoded.sdp.sdp).toContain('a=setup:active');
   });
+
+  it('preserves TURN relay fallback candidates alongside prioritized LAN host candidates', () => {
+    const withRelay = `${SAMPLE_OFFER_SDP}\r\na=candidate:444444 1 udp 16777215 198.51.100.10 51234 typ relay raddr 203.0.113.5 rport 61234 generation 0`;
+    const encoded = compressSDP({ type: 'offer', sdp: withRelay }, 'Super');
+    const decoded = decompressSDP(encoded);
+    expect(decoded.hasLanIpv4).toBe(true);
+    expect(decoded.hasRelay).toBe(true);
+    expect(decoded.sdp.sdp).toContain('192.168.1.42 54321 typ host');
+    expect(decoded.sdp.sdp).toContain('198.51.100.10 51234 typ relay raddr 0.0.0.0 rport 0');
+  });
 });
