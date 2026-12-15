@@ -12,7 +12,7 @@ Every feature or new game module added to GamesP2 must have a spec doc linked in
 | **Feature Roadmap & Ecosystem Wishlist** | Active | Prioritized backlog: Search Bar, Player-Count Filter, Psych!, 2-Player Duels, On-Demand App Downloads, Native Android Nearby Transport | [feature-roadmap.md](./feature-roadmap.md) |
 | **Ludo Party Game Specification** | Implemented | Standalone `GameModule`, 15×15 geometry, rules engine, Host-authoritative sync | [games/ludo.md](./games/ludo.md) |
 | **Skribbl Offline Game Specification** | Implemented | Standalone `GameModule`, dual-channel canvas streaming, word bank, Levenshtein scoring | [games/skribbl.md](./games/skribbl.md) |
-| **Hub Search & Player-Count Filtering** | Planned (PR 4) | Instant search bar and player-count filter pills in `GameHub` | *Pending PR 4* |
+| **Hub Search & Player-Count Filtering** | Implemented | Instant search bar and player-count filter pills in `GameHub` | [hub-discovery-filters.md](./hub-discovery-filters.md) |
 
 ## Declined Directions
 

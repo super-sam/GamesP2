@@ -37,8 +37,8 @@ With the core WebRTC QR pairing engine and initial two party games (*Ludo Party*
 
 | Priority | Feature | Category | Player Range | Target Milestone | Spec Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0** | **Search Bar for Apps** | Hub Discovery | All | **PR 4** (`feat/hub-search-player-filter`) | Planned in PR 4 |
-| **P0** | **Filter Apps by Number of Players** (`All`, `Fits Room`, `2 Players`, `3–4 Players`) | Hub Discovery | All | **PR 4** (`feat/hub-search-player-filter`) | Planned in PR 4 |
+| **P0** | **Search Bar for Apps** | Hub Discovery | All | **PR 4** (`feat/hub-search-player-filter`) | Implemented ([hub-discovery-filters.md](./hub-discovery-filters.md)) |
+| **P0** | **Filter Apps by Number of Players** (`All`, `Fits Room`, `2 Players`, `3–4 Players`) | Hub Discovery | All | **PR 4** (`feat/hub-search-player-filter`) | Implemented ([hub-discovery-filters.md](./hub-discovery-filters.md)) |
 | **P1** | **Psych! Party Bluffing Game** | Party / Trivia | 3–8 Players (3–4 MVP) | Next Game PR | Proposed (below) |
 | **P1** | **2-Player Apps / Duels Collection** (*Connect Four*, *Ultimate Tic-Tac-Toe*, *Dots & Boxes*, *Battleship*) | Duel / Strategy | 2 Players (`min: 2, max: 2`) | Incremental Game PRs | Proposed (below) |
 | **P2** | **Download Specific Apps (On-Demand Offline Packs)** | PWA / Storage | All | Platform PR | Proposed (below) |
@@ -49,11 +49,11 @@ With the core WebRTC QR pairing engine and initial two party games (*Ludo Party*
 
 ## Feature Specifications (Wishlist Backlog)
 
-### 1. Search Bar for Apps *(P0 — Scheduled for PR 4)*
+### 1. Search Bar for Apps *(P0 — Implemented in PR 4; see [hub-discovery-filters.md](./hub-discovery-filters.md))*
 - **Summary:** Instant client-side search input in `GameHub` filtering registered `GameModule` cards across `title`, `tagline`, `category`, `tags`, and `highlights` via `gameRegistry.filter({ query })`.
 - **Key UX Details:** Debounce-free instant filtering (catalog is in-memory), one-tap clear button, accessible label, and empty-state reset CTA.
 
-### 2. Filter Apps by Number of Players *(P0 — Scheduled for PR 4)*
+### 2. Filter Apps by Number of Players *(P0 — Implemented in PR 4; see [hub-discovery-filters.md](./hub-discovery-filters.md))*
 - **Summary:** Tactile filter pills directly beneath the Search Bar in `GameHub`:
   - `All` — show every registered game.
   - `Fits Room (N)` — show only games where `minPlayers <= connectedPlayers.length <= maxPlayers`.

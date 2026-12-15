@@ -146,7 +146,7 @@ In the initial prototype, games were tightly coupled to the Parent Shell and net
 ## Future Improvements
 
 - **Per-Game Standalone Migrations (Complete):** Both [Ludo Party](./games/ludo.md) and [Skribbl Offline](./games/skribbl.md) now run as standalone lazy-loaded `GameModule` packages with zero game-specific types in `src/core/`.
-- **Hub Discovery & Player-Count Filtering:** PR 4 wires `gameRegistry.filter(...)` to an interactive Search Bar and Player-Count filter chips in `GameHub`.
+- **Hub Discovery & Player-Count Filtering (Complete):** [Hub Search & Player-Count Filtering](./hub-discovery-filters.md) wires `gameRegistry.filter(...)` to an instant Search Bar and Player-Count filter pills in `GameHub`.
 - **Selective On-Demand Game Downloads:** Allow users to opt-in to caching heavy content packs (e.g., *Psych!* trivia decks) per `gameId` via Cache Storage API — tracked in [feature-roadmap.md](./feature-roadmap.md).
 
 ## Detailed Implementation Plan
@@ -160,7 +160,7 @@ In the initial prototype, games were tightly coupled to the Parent Shell and net
    - Bootstrap EGM contract `README.md` hierarchy across root and `src/` + create `docs/designs/README.md`, `ecosystem-architecture.md`, and `feature-roadmap.md`.
 2. **PR 2 (`feat/game-ludo-module-spec` — Done):** Migrated Ludo to `src/games/ludo/{manifest.ts,index.ts,README.md}` and added [docs/designs/games/ludo.md](./games/ludo.md).
 3. **PR 3 (`feat/game-skribbl-module-spec` — Done):** Migrated Skribbl to `src/games/skribbl/{manifest.ts,index.ts,skribblStream.ts,README.md}`, removed deprecated Skribbl types from `messages.ts`, and added [docs/designs/games/skribbl.md](./games/skribbl.md).
-4. **PR 4 (`feat/hub-search-player-filter`):** Add Search Bar + Player-Count Filter UI to `GameHub.tsx`, add `docs/designs/hub-discovery-filters.md`, and expand registry filter tests.
+4. **PR 4 (`feat/hub-search-player-filter` — Done):** Added Search Bar + Player-Count Filter UI to `GameHub.tsx`, added [docs/designs/hub-discovery-filters.md](./hub-discovery-filters.md), and expanded registry filter tests.
 
 ## Verification Plan
 
