@@ -9,5 +9,5 @@ Contains all first-party mini-games built against the GamesP2 `GameModule` SDK a
 - **Playability Invariant:** During the incremental per-game migration PRs, `src/games/index.ts` retains temporary thin adapters for games not yet extracted into standalone `manifest.ts` / `index.ts` modules so `main` stays 100% playable at every commit.
 
 ## Subdirectories & Boundaries
-- `ludo/` — *Ludo Party* (`ludoEngine.ts`, `LudoGame.tsx`, `ludoEngine.test.ts`). Currently wired via temporary thin adapter in `index.ts`; standalone `GameModule`, `ludo/README.md`, and `docs/designs/games/ludo.md` land in PR 2.
+- [`ludo/`](./ludo/README.md) — *Ludo Party* standalone `GameModule` (`manifest.ts`, `index.ts`, `ludoEngine.ts`, `LudoGame.tsx`, `ludoEngine.test.ts`). Spec: [docs/designs/games/ludo.md](../../docs/designs/games/ludo.md).
 - `skribbl/` — *Skribbl Offline* (`skribblEngine.ts`, `wordBank.ts`, `SkribblGame.tsx`, `skribblEngine.test.ts`). Currently wired via temporary thin adapter in `index.ts`; standalone `GameModule`, `skribblStream.ts`, `skribbl/README.md`, and `docs/designs/games/skribbl.md` land in PR 3.

@@ -4,7 +4,7 @@ import {
   PLAYER_COLOR_META,
   type PlayerColor,
 } from '../../core/protocol/messages';
-import type { PeerManager, PeerSnapshot } from '../../core/webrtc/PeerManager';
+import type { GameComponentProps } from '../../core/registry/gameModule';
 import {
   BASE_SLOT_COORDS,
   HOME_STRETCH_COORDS,
@@ -18,12 +18,9 @@ import {
   type LudoAction,
   type LudoState,
 } from './ludoEngine';
+import { LUDO_MANIFEST } from './manifest';
 
-interface LudoGameProps {
-  peerManager: PeerManager;
-  snapshot: PeerSnapshot;
-  onReturnHub: () => void;
-}
+const GAME_ID = LUDO_MANIFEST.id;
 
 const CELL = 40;
 const BOARD_PX = CELL * 15; // 600x600 crisp vector coordinate space
@@ -90,7 +87,7 @@ export function LudoGame({
   peerManager,
   snapshot,
   onReturnHub,
-}: LudoGameProps) {
+}: GameComponentProps) {
   const isAuthority = snapshot.mode === 'host' || snapshot.mode === 'local';
   const seqRef = useRef(1);
 
@@ -101,7 +98,7 @@ export function LudoGame({
   // Host broadcasts initial state to guests on match start
   useEffect(() => {
     if (snapshot.mode === 'host') {
-      peerManager.broadcastGameState('ludo', seqRef.current++, state);
+      peerManager.broadcastGameState(GAME_ID, seqRef.current++, state);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot.matchId]);
@@ -110,16 +107,16 @@ export function LudoGame({
   useEffect(() => {
     return peerManager.subscribeGameEvents({
       onGameState: (msg) => {
-        if (snapshot.mode !== 'guest' || msg.gameId !== 'ludo') return;
+        if (snapshot.mode !== 'guest' || msg.gameId !== GAME_ID) return;
         setState(msg.state as LudoState);
       },
       onGameAction: (msg) => {
-        if (!isAuthority || msg.gameId !== 'ludo') return;
+        if (!isAuthority || msg.gameId !== GAME_ID) return;
         const action = msg.action as LudoAction;
         setState((prev) => {
           const next = applyLudoAction(prev, action, msg.playerId);
           if (next !== prev && snapshot.mode === 'host') {
-            peerManager.broadcastGameState('ludo', seqRef.current++, next);
+            peerManager.broadcastGameState(GAME_ID, seqRef.current++, next);
           }
           return next;
         });
@@ -138,7 +135,7 @@ export function LudoGame({
       : snapshot.localPlayerId;
 
   const dispatchAction = (action: LudoAction) => {
-    peerManager.sendGameAction('ludo', action, actingId);
+    peerManager.sendGameAction(GAME_ID, action, actingId);
   };
 
   // Group tokens occupying the exact same visual tile so stacked tokens fan out cleanly
@@ -599,3 +596,5 @@ export function LudoGame({
     </div>
   );
 }
+
+export default LudoGame;
