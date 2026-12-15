@@ -1,13 +1,31 @@
-import { useCallback, useEffect, useState } from 'react';
+import {
+  Suspense,
+  createElement,
+  lazy,
+  useCallback,
+  useEffect,
+  useState,
+  type ComponentType,
+} from 'react';
 import { GameHub } from './core/components/GameHub';
 import { QRLobby } from './core/components/QRLobby';
 import type { GameId } from './core/protocol/messages';
+import type { GameComponentProps, GameModule } from './core/registry/gameModule';
+import { gameRegistry } from './core/registry/gameRegistry';
 import { PeerManager, type PeerSnapshot } from './core/webrtc/PeerManager';
 import { useWakeLock } from './core/webrtc/useWakeLock';
-import { LudoGame } from './games/ludo/LudoGame';
-import { SkribblGame } from './games/skribbl/SkribblGame';
 
 type ShellScreen = 'lobby' | 'hub' | 'pair-more';
+
+const lazyGameCache = new Map<GameId, ComponentType<GameComponentProps>>();
+
+function getLazyGameComponent(mod: GameModule): ComponentType<GameComponentProps> {
+  const existing = lazyGameCache.get(mod.manifest.id);
+  if (existing) return existing;
+  const LazyComp = lazy(mod.load);
+  lazyGameCache.set(mod.manifest.id, LazyComp);
+  return LazyComp;
+}
 
 export function App() {
   const [peerManager] = useState<PeerManager>(() => new PeerManager());
@@ -65,26 +83,50 @@ export function App() {
     setScreen('lobby');
   }, [peerManager]);
 
-  // Active Game Module
-  if (snapshot.activeGame === 'ludo') {
-    return (
-      <LudoGame
-        key={snapshot.matchId}
-        peerManager={peerManager}
-        snapshot={snapshot}
-        onReturnHub={handleReturnHub}
-      />
-    );
-  }
+  // Active Game Module resolved dynamically from GameRegistry
+  if (snapshot.activeGame) {
+    const activeModule = gameRegistry.get(snapshot.activeGame);
+    if (!activeModule) {
+      return (
+        <div className="mx-auto flex min-h-screen w-full max-w-md flex-col items-center justify-center px-6 text-center">
+          <div className="surface-elevated w-full rounded-3xl p-6 space-y-4">
+            <h1 className="text-lg font-bold text-white">Game Not Installed</h1>
+            <p className="text-xs text-slate-400">
+              Game module <code className="text-amber-300">{snapshot.activeGame}</code> is not
+              registered on this device.
+            </p>
+            <button
+              type="button"
+              onClick={handleReturnHub}
+              className="tactile-btn w-full rounded-2xl bg-amber-400 px-4 py-3 text-sm font-bold text-slate-950"
+            >
+              Return to Game Hub
+            </button>
+          </div>
+        </div>
+      );
+    }
 
-  if (snapshot.activeGame === 'skribbl') {
     return (
-      <SkribblGame
-        key={snapshot.matchId}
-        peerManager={peerManager}
-        snapshot={snapshot}
-        onReturnHub={handleReturnHub}
-      />
+      <Suspense
+        fallback={
+          <div className="mx-auto flex min-h-screen w-full max-w-md flex-col items-center justify-center px-6 text-center">
+            <div className="surface-panel rounded-3xl px-6 py-5 space-y-2">
+              <div className="text-sm font-bold text-white">
+                Loading {activeModule.manifest.title}...
+              </div>
+              <p className="text-xs text-slate-400">Preparing offline game bundle</p>
+            </div>
+          </div>
+        }
+      >
+        {createElement(getLazyGameComponent(activeModule), {
+          key: snapshot.matchId,
+          peerManager,
+          snapshot,
+          onReturnHub: handleReturnHub,
+        })}
+      </Suspense>
     );
   }
 

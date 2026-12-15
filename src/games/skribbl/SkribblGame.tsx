@@ -22,6 +22,7 @@ import {
 } from 'react';
 import {
   PLAYER_COLOR_META,
+  type GameStreamPayload,
   type SkribblStrokePoint,
 } from '../../core/protocol/messages';
 import type { PeerManager, PeerSnapshot } from '../../core/webrtc/PeerManager';
@@ -241,7 +242,7 @@ export function SkribblGame({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        const payload = msg.payload;
+        const payload = msg.payload as GameStreamPayload;
         if (payload.type === 'STROKE_SEGMENT') {
           drawSegmentOnCtx(
             ctx,

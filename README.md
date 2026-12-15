@@ -1,37 +1,37 @@
-# GamesP2 — Offline P2P Party Game Hub
+# GamesP2 Blueprint
 
-**GamesP2** is a 100% offline-first Progressive Web App (PWA) for nearby multiplayer party games. Devices connect directly peer-to-peer over local Wi-Fi or mobile hotspot using **WebRTC DataChannels** and **compressed QR code handshakes** — with zero backend servers and zero internet required after initial load.
+## System Overview
+**GamesP2** is a 100% offline-first Progressive Web App (PWA) party-game hub deployed as a static site on GitHub Pages (`https://super-sam.github.io/GamesP2/`). Devices connect peer-to-peer over local Wi-Fi or mobile hotspot using compressed WebRTC SDP QR handshakes (`GP2O2:` / `GP2A2:`) with automatic E2EE relay fallback on AP-isolated routers — requiring zero backend servers and zero internet after first load.
 
-## Features
+GamesP2 separates a reusable **Parent Shell** (QR pairing lobby, room roster, Star-Topology P2P router, Screen Wake Lock, and `GameRegistry`) from **pluggable, lazy-loaded Game Modules** (currently *Ludo Party* and *Skribbl Offline*, extensible to *Psych!*, 2-player duels, and on-demand offline packs).
 
-- **100% Offline-First PWA:** Precached via `vite-plugin-pwa` + Workbox so the entire app loads and plays offline.
-- **QR Code WebRTC Handshake:** SDP payloads are stripped of unused media lines, filtered for local host ICE candidates, and compressed with `lz-string` (`GP2O:` / `GP2A:`) for fast, low-density QR scanning.
-- **Star-Topology P2P Engine (`Host ↔ up to 3 Guests`):**
-  - `reliable` ordered DataChannel for lobby roster, game launches, Ludo turns, and Skribbl guesses/scores.
-  - `fast` unreliable DataChannel (`ordered: false, maxRetransmits: 0`) for smooth live canvas strokes.
-- **Screen Wake Lock:** Keeps mobile screens awake automatically while in a room or game.
-- **Solo / Pass-and-Play Test Mode:** Play 2–4 player games on a single device with zero camera pairing required.
-
-## Included Party Games
-
-1. **Ludo Party (`2–4 players`):** Roll 6 to exit base, 8 safe start & star tiles, captures, bonus rolls, triple-6 forfeit, and exact-roll home stretch on an animated SVG board.
-2. **Skribbl Offline (`2–4 players`):** 160+ bundled offline drawable words, touch-friendly HTML5 canvas (10 colors, eraser, 3 brush sizes, undo/clear), live stroke streaming, progressive letter hints, typo-aware `"So close!"` matching, and speed-based scoring.
-
-## Local Development
-
+## Quickstart & Deployment
 ```bash
 npm install
 npm run dev
 ```
 
-Run tests, lint, and production build:
+Configured with `base: './'` in `vite.config.ts` (Workbox precaching via `vite-plugin-pwa`) and `.github/workflows/deploy.yml` for automated GitHub Pages deployment on push to `main`.
 
+## Subdirectories & System Boundaries
+- [`docs/designs/`](./docs/designs/README.md) — Living EGM architecture specifications, per-game specs, and the prioritized feature roadmap (`ecosystem-architecture.md`, `feature-roadmap.md`).
+- [`src/`](./src/README.md) — Application source tree:
+  - [`src/core/`](./src/core/README.md) — Game-agnostic protocol, WebRTC/relay transport, `GameRegistry` SDK, and Shell UI (`QRLobby`, `GameHub`).
+  - [`src/games/`](./src/games/README.md) — Pluggable game modules and central `registerBuiltinGames` entrypoint.
+
+## Global Invariants
+1. **Unidirectional Dependency Graph:** `src/core/` MUST NEVER import from `src/games/`. Only `src/main.tsx` invokes `registerBuiltinGames()`, and `src/App.tsx` + `src/core/components/GameHub.tsx` read games exclusively through `gameRegistry`.
+2. **Host-Authoritative Determinism:** Every game owns a pure reducer engine (`(state, action, actorId) => nextState`) executed authoritatively by the Host (or local Pass-and-Play device) and broadcast via `GAME_STATE`.
+3. **Offline-First PWA Integrity:** Every bundled game must work with zero network requests after initial load, and all emitted lazy chunks must remain covered by Workbox precaching (`vite.config.ts`).
+4. **Incremental Playability & Spec-First Growth:** Every new game or major feature ships in its own incremental PR with a dedicated EGM spec doc under `docs/designs/`, updated `README.md` contracts, and a green lint/test/build gate.
+
+## Global Side Effects
+- Browser Camera (`html5-qrcode`) during QR scanning in `QRLobby`.
+- Local LAN WebRTC UDP/ICE sockets, optional E2EE WebSocket MQTT relay fallback when internet is available and direct UDP is blocked, and Screen Wake Lock (`navigator.wakeLock`).
+- Service Worker registration and Workbox Cache Storage precaching (`vite-plugin-pwa`).
+
+## System Verification
+Run the full lint, unit test, and production bundle verification pipeline:
 ```bash
-npm run lint
-npm test
-npm run build
+npm run lint && npm test && npm run build
 ```
-
-## GitHub Pages Deployment
-
-Configured with `base: './'` in `vite.config.ts` and `.github/workflows/deploy.yml` to build and deploy `dist/` automatically to `https://super-sam.github.io/GamesP2/` on push to `main`.

@@ -1,16 +1,22 @@
 import {
   Crown,
   Dices,
+  Layers,
   LogOut,
   Palette,
   Play,
+  Puzzle,
+  Sparkles,
   Sun,
+  Swords,
   UserPlus,
   Users,
   WifiOff,
   X,
 } from 'lucide-react';
 import { PLAYER_COLOR_META, type GameId } from '../protocol/messages';
+import type { GameIconKey } from '../registry/gameModule';
+import { gameRegistry } from '../registry/gameRegistry';
 import { MAX_PLAYERS, type PeerSnapshot } from '../webrtc/PeerManager';
 
 interface GameHubProps {
@@ -23,42 +29,29 @@ interface GameHubProps {
   onLeaveRoom: () => void;
 }
 
-interface GameCardSpec {
-  id: GameId;
-  title: string;
-  tagline: string;
-  players: string;
-  duration: string;
-  accentHex: string;
-  accentSoft: string;
-  highlights: string[];
-  icon: 'ludo' | 'skribbl';
+function renderGameIcon(icon: GameIconKey) {
+  switch (icon) {
+    case 'ludo':
+      return <Dices className="h-6 w-6" />;
+    case 'skribbl':
+      return <Palette className="h-6 w-6" />;
+    case 'psych':
+      return <Sparkles className="h-6 w-6" />;
+    case 'duel':
+      return <Swords className="h-6 w-6" />;
+    case 'cards':
+      return <Layers className="h-6 w-6" />;
+    case 'puzzle':
+    default:
+      return <Puzzle className="h-6 w-6" />;
+  }
 }
 
-const GAMES: readonly GameCardSpec[] = [
-  {
-    id: 'ludo',
-    title: 'Ludo Party',
-    tagline: 'Race all 4 tokens home across safe star tiles, ambush rivals, and chain bonus rolls.',
-    players: '2–4 Players',
-    duration: '10–15 min',
-    accentHex: '#f95738',
-    accentSoft: 'bg-[#f95738]/15 text-[#ff866e]',
-    highlights: ['Roll 6 to exit', 'Safe star tiles', 'Captures & bonus turns'],
-    icon: 'ludo',
-  },
-  {
-    id: 'skribbl',
-    title: 'Skribbl Offline',
-    tagline: 'Draw from 160+ bundled party words while friends race to guess live over fast P2P.',
-    players: '2–4 Players',
-    duration: '5–10 min',
-    accentHex: '#06b6d4',
-    accentSoft: 'bg-cyan-500/15 text-cyan-300',
-    highlights: ['160+ offline words', 'Smooth live strokes', 'Speed-bonus scoring'],
-    icon: 'skribbl',
-  },
-] as const;
+function formatPlayerRange(minPlayers: number, maxPlayers: number): string {
+  return minPlayers === maxPlayers
+    ? `${minPlayers} Players`
+    : `${minPlayers}–${maxPlayers} Players`;
+}
 
 export function GameHub({
   snapshot,
@@ -73,6 +66,7 @@ export function GameHub({
   const connectedPlayers = snapshot.players.filter((p) => p.connected);
   const canAddFriend = snapshot.mode === 'host' && snapshot.players.length < MAX_PLAYERS;
   const needsMorePlayers = snapshot.mode === 'host' && connectedPlayers.length < 2;
+  const games = gameRegistry.list();
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-2xl flex-col px-4 py-5 sm:py-8">
@@ -236,11 +230,26 @@ export function GameHub({
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          {GAMES.map((game) => {
-            const disabled = !isHostOrLocal || needsMorePlayers;
+          {games.map(({ manifest }) => {
+            const tooFew = connectedPlayers.length < manifest.minPlayers;
+            const tooMany = connectedPlayers.length > manifest.maxPlayers;
+            const disabled = !isHostOrLocal || tooFew || tooMany;
+
+            let launchLabel = `Play ${manifest.title}`;
+            if (!isHostOrLocal) {
+              launchLabel = 'Host Starts Game';
+            } else if (tooFew) {
+              launchLabel =
+                manifest.minPlayers === 2
+                  ? 'Pair a Friend First'
+                  : `Need ${manifest.minPlayers}+ Players`;
+            } else if (tooMany) {
+              launchLabel = `Max ${manifest.maxPlayers} Players`;
+            }
+
             return (
               <article
-                key={game.id}
+                key={manifest.id}
                 className="surface-elevated flex flex-col justify-between rounded-3xl p-5 space-y-5"
               >
                 <div className="space-y-4">
@@ -248,33 +257,29 @@ export function GameHub({
                     <div
                       className="flex h-12 w-12 items-center justify-center rounded-2xl"
                       style={{
-                        backgroundColor: `${game.accentHex}22`,
-                        color: game.accentHex,
+                        backgroundColor: `${manifest.accentHex}22`,
+                        color: manifest.accentHex,
                       }}
                     >
-                      {game.icon === 'ludo' ? (
-                        <Dices className="h-6 w-6" />
-                      ) : (
-                        <Palette className="h-6 w-6" />
-                      )}
+                      {renderGameIcon(manifest.icon)}
                     </div>
                     <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-400">
                       <span className="rounded-lg bg-slate-900/90 px-2.5 py-1">
-                        {game.players}
+                        {formatPlayerRange(manifest.minPlayers, manifest.maxPlayers)}
                       </span>
                       <span className="rounded-lg bg-slate-900/90 px-2.5 py-1">
-                        {game.duration}
+                        {manifest.durationLabel}
                       </span>
                     </div>
                   </div>
 
                   <div className="space-y-1.5">
-                    <h3 className="text-xl font-bold text-white">{game.title}</h3>
-                    <p className="text-xs leading-relaxed text-slate-400">{game.tagline}</p>
+                    <h3 className="text-xl font-bold text-white">{manifest.title}</h3>
+                    <p className="text-xs leading-relaxed text-slate-400">{manifest.tagline}</p>
                   </div>
 
                   <ul className="flex flex-wrap gap-1.5">
-                    {game.highlights.map((item) => (
+                    {manifest.highlights.map((item) => (
                       <li
                         key={item}
                         className="rounded-lg bg-slate-900/80 px-2.5 py-1 text-[11px] font-medium text-slate-300"
@@ -286,19 +291,18 @@ export function GameHub({
                 </div>
 
                 <button
-                  id={`btn-launch-${game.id}`}
+                  id={`btn-launch-${manifest.id}`}
                   type="button"
                   disabled={disabled}
-                  onClick={() => onLaunchGame(game.id)}
-                  className="tactile-btn flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-45"
-                  style={{ backgroundColor: game.accentHex, color: game.id === 'ludo' ? '#fff' : '#082f49' }}
+                  onClick={() => onLaunchGame(manifest.id)}
+                  className="tactile-btn flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-bold disabled:cursor-not-allowed disabled:opacity-45"
+                  style={{
+                    backgroundColor: manifest.accentHex,
+                    color: manifest.buttonTextHex,
+                  }}
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  {isHostOrLocal
-                    ? needsMorePlayers
-                      ? 'Pair a Friend First'
-                      : `Play ${game.title}`
-                    : 'Host Starts Game'}
+                  {launchLabel}
                 </button>
               </article>
             );

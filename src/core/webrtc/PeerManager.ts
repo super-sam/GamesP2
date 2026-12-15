@@ -6,7 +6,6 @@ import {
   type GameId,
   type GameStateMessage,
   type GameStreamMessage,
-  type GameStreamPayload,
   type PlayerInfo,
   type SessionMode,
   type WireMessage,
@@ -1583,8 +1582,12 @@ export class PeerManager {
     this.sendReliable(msg);
   }
 
-  public sendGameStream(gameId: GameId, payload: GameStreamPayload, overrideSenderId?: string) {
-    const msg: GameStreamMessage = {
+  public sendGameStream<TPayload = unknown>(
+    gameId: GameId,
+    payload: TPayload,
+    overrideSenderId?: string,
+  ) {
+    const msg: GameStreamMessage<TPayload> = {
       kind: 'GAME_STREAM',
       gameId,
       senderId: overrideSenderId ?? this.localPlayerId,

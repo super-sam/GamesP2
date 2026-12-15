@@ -42,7 +42,11 @@ export const PLAYER_COLOR_META: Record<
   },
 };
 
-export type GameId = 'ludo' | 'skribbl';
+/**
+ * Open game identifier string (e.g. 'ludo', 'skribbl', 'psych').
+ * Kept open so new games plug into GameRegistry without modifying core protocol types.
+ */
+export type GameId = string;
 
 export interface PlayerInfo {
   id: string;
@@ -96,11 +100,13 @@ export interface GameActionMessage<TAction = unknown> {
   action: TAction;
 }
 
+/** @deprecated Moved to src/games/skribbl/skribblStream.ts in the Skribbl module migration PR. */
 export interface SkribblStrokePoint {
   x: number; // normalized 0..1
   y: number; // normalized 0..1
 }
 
+/** @deprecated Moved to src/games/skribbl/skribblStream.ts in the Skribbl module migration PR. */
 export type GameStreamPayload =
   | {
       type: 'STROKE_SEGMENT';
@@ -124,11 +130,11 @@ export type GameStreamPayload =
       type: 'CANVAS_UNDO';
     };
 
-export interface GameStreamMessage {
+export interface GameStreamMessage<TPayload = unknown> {
   kind: 'GAME_STREAM';
   gameId: GameId;
   senderId: string;
-  payload: GameStreamPayload;
+  payload: TPayload;
 }
 
 export type WireMessage =
