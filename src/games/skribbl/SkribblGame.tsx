@@ -20,12 +20,9 @@ import {
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import {
-  PLAYER_COLOR_META,
-  type GameStreamPayload,
-  type SkribblStrokePoint,
-} from '../../core/protocol/messages';
-import type { PeerManager, PeerSnapshot } from '../../core/webrtc/PeerManager';
+import { PLAYER_COLOR_META } from '../../core/protocol/messages';
+import type { GameComponentProps } from '../../core/registry/gameModule';
+import { SKRIBBL_MANIFEST } from './manifest';
 import {
   applySkribblAction,
   buildMaskedWord,
@@ -33,12 +30,9 @@ import {
   type SkribblAction,
   type SkribblState,
 } from './skribblEngine';
+import type { SkribblStreamPayload, SkribblStrokePoint } from './skribblStream';
 
-interface SkribblGameProps {
-  peerManager: PeerManager;
-  snapshot: PeerSnapshot;
-  onReturnHub: () => void;
-}
+const GAME_ID = SKRIBBL_MANIFEST.id;
 
 interface StrokeRecord {
   id: string;
@@ -128,7 +122,7 @@ export function SkribblGame({
   peerManager,
   snapshot,
   onReturnHub,
-}: SkribblGameProps) {
+}: GameComponentProps) {
   const isAuthority = snapshot.mode === 'host' || snapshot.mode === 'local';
   const seqRef = useRef(1);
 
@@ -197,7 +191,7 @@ export function SkribblGame({
   // Host broadcasts initial state on launch
   useEffect(() => {
     if (snapshot.mode === 'host') {
-      peerManager.broadcastGameState('skribbl', seqRef.current++, state);
+      peerManager.broadcastGameState(GAME_ID, seqRef.current++, state);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot.matchId]);
@@ -209,7 +203,7 @@ export function SkribblGame({
       setState((prev) => {
         const next = applySkribblAction(prev, { type: 'TICK' }, snapshot.localPlayerId);
         if (next !== prev && snapshot.mode === 'host') {
-          peerManager.broadcastGameState('skribbl', seqRef.current++, next);
+          peerManager.broadcastGameState(GAME_ID, seqRef.current++, next);
         }
         return next;
       });
@@ -221,28 +215,28 @@ export function SkribblGame({
   useEffect(() => {
     return peerManager.subscribeGameEvents({
       onGameState: (msg) => {
-        if (snapshot.mode !== 'guest' || msg.gameId !== 'skribbl') return;
+        if (snapshot.mode !== 'guest' || msg.gameId !== GAME_ID) return;
         setState(msg.state as SkribblState);
       },
       onGameAction: (msg) => {
-        if (!isAuthority || msg.gameId !== 'skribbl') return;
+        if (!isAuthority || msg.gameId !== GAME_ID) return;
         const action = msg.action as SkribblAction;
         setState((prev) => {
           const next = applySkribblAction(prev, action, msg.playerId);
           if (next !== prev && snapshot.mode === 'host') {
-            peerManager.broadcastGameState('skribbl', seqRef.current++, next);
+            peerManager.broadcastGameState(GAME_ID, seqRef.current++, next);
           }
           return next;
         });
       },
       onGameStream: (msg) => {
-        if (msg.gameId !== 'skribbl') return;
+        if (msg.gameId !== GAME_ID) return;
         const canvas = canvasRef.current;
         if (!canvas) return;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
-        const payload = msg.payload as GameStreamPayload;
+        const payload = msg.payload as SkribblStreamPayload;
         if (payload.type === 'STROKE_SEGMENT') {
           drawSegmentOnCtx(
             ctx,
@@ -297,7 +291,7 @@ export function SkribblGame({
 
   const dispatchAction = useCallback(
     (action: SkribblAction, asPlayerId?: string) => {
-      peerManager.sendGameAction('skribbl', action, asPlayerId ?? activePerspectiveId);
+      peerManager.sendGameAction(GAME_ID, action, asPlayerId ?? activePerspectiveId);
     },
     [peerManager, activePerspectiveId],
   );
@@ -353,8 +347,8 @@ export function SkribblGame({
       drawSegmentOnCtx(ctx, canvas.width, canvas.height, stroke.color, stroke.size, prev, pt);
     }
 
-    peerManager.sendGameStream(
-      'skribbl',
+    peerManager.sendGameStream<SkribblStreamPayload>(
+      GAME_ID,
       {
         type: 'STROKE_SEGMENT',
         strokeId: stroke.id,
@@ -373,8 +367,8 @@ export function SkribblGame({
     activeStrokeRef.current = null;
     strokesRef.current = [...strokesRef.current, stroke];
     setStrokeCounter({ turn: state.turnCounter, count: strokesRef.current.length });
-    peerManager.sendGameStream(
-      'skribbl',
+    peerManager.sendGameStream<SkribblStreamPayload>(
+      GAME_ID,
       {
         type: 'STROKE_COMMIT',
         strokeId: stroke.id,
@@ -391,7 +385,11 @@ export function SkribblGame({
     strokesRef.current = [];
     setStrokeCounter({ turn: state.turnCounter, count: 0 });
     if (canvasRef.current) redrawCanvas(canvasRef.current, []);
-    peerManager.sendGameStream('skribbl', { type: 'CANVAS_CLEAR' }, activePerspectiveId);
+    peerManager.sendGameStream<SkribblStreamPayload>(
+      GAME_ID,
+      { type: 'CANVAS_CLEAR' },
+      activePerspectiveId,
+    );
   };
 
   const handleUndoStroke = () => {
@@ -399,7 +397,11 @@ export function SkribblGame({
     strokesRef.current = strokesRef.current.slice(0, -1);
     setStrokeCounter({ turn: state.turnCounter, count: strokesRef.current.length });
     if (canvasRef.current) redrawCanvas(canvasRef.current, strokesRef.current);
-    peerManager.sendGameStream('skribbl', { type: 'CANVAS_UNDO' }, activePerspectiveId);
+    peerManager.sendGameStream<SkribblStreamPayload>(
+      GAME_ID,
+      { type: 'CANVAS_UNDO' },
+      activePerspectiveId,
+    );
   };
 
   const handleGuessSubmit = (ev: FormEvent) => {
@@ -900,3 +902,5 @@ export function SkribblGame({
     </div>
   );
 }
+
+export default SkribblGame;

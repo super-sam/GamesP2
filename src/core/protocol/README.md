@@ -11,7 +11,6 @@ Defines the game-agnostic JSON wire protocol (`WireMessage`) exchanged over Game
 - `[messages.ts:GameStateMessage]`, `[messages.ts:GameActionMessage]`, `[messages.ts:GameStreamMessage]` — Generic game synchronization envelopes (`TState`, `TAction`, `TPayload`).
 - `[messages.ts:WireMessage]` — Discriminated union of all shell and game envelopes.
 - `[messages.ts:encodeMessage]`, `[messages.ts:decodeMessage]` — JSON serialization and runtime shape validation (`kind` string check, returning `null` on malformed input).
-- *Temporary deprecated aliases:* `[messages.ts:SkribblStrokePoint]` and `[messages.ts:GameStreamPayload]` remain until the Skribbl standalone module PR moves them into `src/games/skribbl/`.
 
 ## Invariants
 - Core protocol files MUST NOT import from `src/games/*` or `src/core/components/*`.
