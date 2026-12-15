@@ -14,10 +14,10 @@ npm run dev
 Configured with `base: './'` in `vite.config.ts` (Workbox precaching via `vite-plugin-pwa`) and `.github/workflows/deploy.yml` for automated GitHub Pages deployment on push to `main`.
 
 ## Subdirectories & System Boundaries
-- [`docs/designs/`](./docs/designs/README.md) — Living EGM architecture specifications, per-game specs, and the prioritized feature roadmap (`ecosystem-architecture.md`, `feature-roadmap.md`).
+- [`docs/designs/`](./docs/designs/README.md) — Living EGM architecture specifications (`ecosystem-architecture.md`, `feature-roadmap.md`) and per-game specs ([`games/ludo.md`](./docs/designs/games/ludo.md), [`games/skribbl.md`](./docs/designs/games/skribbl.md)).
 - [`src/`](./src/README.md) — Application source tree:
   - [`src/core/`](./src/core/README.md) — Game-agnostic protocol, WebRTC/relay transport, `GameRegistry` SDK, and Shell UI (`QRLobby`, `GameHub`).
-  - [`src/games/`](./src/games/README.md) — Pluggable game modules and central `registerBuiltinGames` entrypoint.
+  - [`src/games/`](./src/games/README.md) — Standalone lazy-loaded game modules ([`ludo/`](./src/games/ludo/README.md), [`skribbl/`](./src/games/skribbl/README.md)) and central `registerBuiltinGames` entrypoint.
 
 ## Global Invariants
 1. **Unidirectional Dependency Graph:** `src/core/` MUST NEVER import from `src/games/`. Only `src/main.tsx` invokes `registerBuiltinGames()`, and `src/App.tsx` + `src/core/components/GameHub.tsx` read games exclusively through `gameRegistry`.

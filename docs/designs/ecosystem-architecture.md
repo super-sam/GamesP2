@@ -92,7 +92,7 @@ In the initial prototype, games were tightly coupled to the Parent Shell and net
 |  | src/games/ludo/             |    | src/games/skribbl/             |  |
 |  |  manifest.ts + index.ts     |    |  manifest.ts + index.ts        |  |
 |  |  ludoEngine.ts + LudoGame   |    |  skribblEngine + skribblStream |  |
-|  |  (Standalone GameModule)    |    |  (PR 3 standalone migration)   |  |
+|  |  (Standalone GameModule)    |    |  (Standalone GameModule)       |  |
 |  +-----------------------------+    +--------------------------------+  |
 |  +-----------------------------+    +--------------------------------+  |
 |  | Future: src/games/psych/    |    | Future: src/games/duels/*      |  |
@@ -145,21 +145,21 @@ In the initial prototype, games were tightly coupled to the Parent Shell and net
 
 ## Future Improvements
 
-- **Per-Game Standalone Migrations:** [Ludo Party](./games/ludo.md) is migrated to a standalone `GameModule`; PR 3 (*Skribbl Offline*) replaces the remaining temporary adapter in `src/games/index.ts` and removes deprecated Skribbl stream types from `messages.ts`.
+- **Per-Game Standalone Migrations (Complete):** Both [Ludo Party](./games/ludo.md) and [Skribbl Offline](./games/skribbl.md) now run as standalone lazy-loaded `GameModule` packages with zero game-specific types in `src/core/`.
 - **Hub Discovery & Player-Count Filtering:** PR 4 wires `gameRegistry.filter(...)` to an interactive Search Bar and Player-Count filter chips in `GameHub`.
 - **Selective On-Demand Game Downloads:** Allow users to opt-in to caching heavy content packs (e.g., *Psych!* trivia decks) per `gameId` via Cache Storage API — tracked in [feature-roadmap.md](./feature-roadmap.md).
 
 ## Detailed Implementation Plan
 
 1. **PR 1 (`refactor/egm-ecosystem-base` — Done):**
-   - Open `GameId = string` and genericize `GameStreamMessage<TPayload>` in `src/core/protocol/messages.ts` (keeping `@deprecated` Skribbl stream aliases until PR 3).
+   - Open `GameId = string` and genericize `GameStreamMessage<TPayload>` in `src/core/protocol/messages.ts`.
    - Genericize `PeerManager.sendGameStream<TPayload>` in `src/core/webrtc/PeerManager.ts`.
    - Create `src/core/registry/gameModule.ts`, `src/core/registry/gameRegistry.ts`, and `src/core/registry/gameRegistry.test.ts`.
-   - Create `src/games/index.ts` (`registerBuiltinGames`) with temporary adapters for Ludo and Skribbl; call it from `src/main.tsx`.
+   - Create `src/games/index.ts` (`registerBuiltinGames`) and call it from `src/main.tsx`.
    - Refactor `src/App.tsx` (cached `React.lazy` + `<Suspense>` + unknown-game fallback) and `src/core/components/GameHub.tsx` (registry-driven cards and manifest-based player-count checks).
    - Bootstrap EGM contract `README.md` hierarchy across root and `src/` + create `docs/designs/README.md`, `ecosystem-architecture.md`, and `feature-roadmap.md`.
 2. **PR 2 (`feat/game-ludo-module-spec` — Done):** Migrated Ludo to `src/games/ludo/{manifest.ts,index.ts,README.md}` and added [docs/designs/games/ludo.md](./games/ludo.md).
-3. **PR 3 (`feat/game-skribbl-module-spec`):** Migrate Skribbl to `src/games/skribbl/{manifest.ts,index.ts,skribblStream.ts,README.md}`, remove deprecated Skribbl types from `messages.ts`, and add `docs/designs/games/skribbl.md`.
+3. **PR 3 (`feat/game-skribbl-module-spec` — Done):** Migrated Skribbl to `src/games/skribbl/{manifest.ts,index.ts,skribblStream.ts,README.md}`, removed deprecated Skribbl types from `messages.ts`, and added [docs/designs/games/skribbl.md](./games/skribbl.md).
 4. **PR 4 (`feat/hub-search-player-filter`):** Add Search Bar + Player-Count Filter UI to `GameHub.tsx`, add `docs/designs/hub-discovery-filters.md`, and expand registry filter tests.
 
 ## Verification Plan

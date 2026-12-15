@@ -11,7 +11,7 @@ Every feature or new game module added to GamesP2 must have a spec doc linked in
 | **App Ecosystem & Extensible Game Architecture** | Active | Parent Shell, P2P + Encrypted Relay transport, `GameModule` / `GameRegistry` SDK, lazy-split offline packs | [ecosystem-architecture.md](./ecosystem-architecture.md) |
 | **Feature Roadmap & Ecosystem Wishlist** | Active | Prioritized backlog: Search Bar, Player-Count Filter, Psych!, 2-Player Duels, On-Demand App Downloads, Native Android Nearby Transport | [feature-roadmap.md](./feature-roadmap.md) |
 | **Ludo Party Game Specification** | Implemented | Standalone `GameModule`, 15×15 geometry, rules engine, Host-authoritative sync | [games/ludo.md](./games/ludo.md) |
-| **Skribbl Offline Game Specification** | Planned (PR 3) | Standalone `GameModule`, dual-channel canvas streaming, word bank, Levenshtein scoring | *Pending PR 3* |
+| **Skribbl Offline Game Specification** | Implemented | Standalone `GameModule`, dual-channel canvas streaming, word bank, Levenshtein scoring | [games/skribbl.md](./games/skribbl.md) |
 | **Hub Search & Player-Count Filtering** | Planned (PR 4) | Instant search bar and player-count filter pills in `GameHub` | *Pending PR 4* |
 
 ## Declined Directions

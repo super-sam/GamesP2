@@ -100,36 +100,6 @@ export interface GameActionMessage<TAction = unknown> {
   action: TAction;
 }
 
-/** @deprecated Moved to src/games/skribbl/skribblStream.ts in the Skribbl module migration PR. */
-export interface SkribblStrokePoint {
-  x: number; // normalized 0..1
-  y: number; // normalized 0..1
-}
-
-/** @deprecated Moved to src/games/skribbl/skribblStream.ts in the Skribbl module migration PR. */
-export type GameStreamPayload =
-  | {
-      type: 'STROKE_SEGMENT';
-      strokeId: string;
-      color: string;
-      size: number;
-      from: SkribblStrokePoint;
-      to: SkribblStrokePoint;
-    }
-  | {
-      type: 'STROKE_COMMIT';
-      strokeId: string;
-      color: string;
-      size: number;
-      points: SkribblStrokePoint[];
-    }
-  | {
-      type: 'CANVAS_CLEAR';
-    }
-  | {
-      type: 'CANVAS_UNDO';
-    };
-
 export interface GameStreamMessage<TPayload = unknown> {
   kind: 'GAME_STREAM';
   gameId: GameId;
